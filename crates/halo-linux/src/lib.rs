@@ -29,6 +29,8 @@ pub use halo_win::{HotkeyEvent, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
 
 #[cfg(target_os = "linux")]
 pub use imp::*;
+#[cfg(target_os = "linux")]
+pub use x11::Pointer;
 
 #[cfg(target_os = "linux")]
 mod imp {

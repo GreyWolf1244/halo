@@ -166,6 +166,51 @@ pub fn frame(app: &AppHandle, f: Frame) {
     let _ = (app, f);
 }
 
+/// A drag started or ended on the pill. Tight mode: the pointer soon leaves
+/// the small window, so follow the global pointer from here and send it to
+/// the page ("halo://pointer", work-area logical px) until the button is up.
+pub fn drag(app: &AppHandle, active: bool) {
+    let st = app.state::<crate::AppState>();
+    st.overlay.dragging.store(active, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    {
+        static POLLING: AtomicBool = AtomicBool::new(false);
+        if !active || !tight_mode() || POLLING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let a = app.clone();
+        let spawned = std::thread::Builder::new().name("halo-pill-drag".into()).spawn(move || {
+            let scale = a.get_webview_window(LABEL).and_then(|w| w.scale_factor().ok()).unwrap_or(1.0);
+            if let Some(p) = halo_linux::Pointer::open() {
+                let started = std::time::Instant::now();
+                let mut last: Option<(i32, i32, bool)> = None;
+                loop {
+                    let st = a.state::<crate::AppState>();
+                    if !st.overlay.dragging.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Some(q) = p.query() else { break };
+                    if last != Some(q) {
+                        last = Some(q);
+                        let area = st.overlay.info.lock().unwrap().area;
+                        let v = serde_json::json!({ "x": q.0 as f64 / scale - area[0], "y": q.1 as f64 / scale - area[1], "down": q.2 });
+                        let _ = a.emit_to(LABEL, "halo://pointer", v);
+                    }
+                    // Let go (give the press a moment to register first).
+                    if !q.2 && started.elapsed() > Duration::from_millis(60) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            }
+            POLLING.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            POLLING.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Cover the primary monitor's work area (not the taskbar).
 pub fn place(app: &AppHandle, w: &WebviewWindow) {
     let monitor = w.primary_monitor().ok().flatten().or_else(|| app.get_webview_window("main").and_then(|m| m.current_monitor().ok().flatten()));

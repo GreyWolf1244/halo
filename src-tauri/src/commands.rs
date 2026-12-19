@@ -648,8 +648,8 @@ pub fn overlay_frame(app: AppHandle, x: f64, y: f64, w: f64, h: f64, shapes: Vec
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn overlay_drag(st: State<'_, AppState>, active: bool) {
-    st.overlay.dragging.store(active, Ordering::SeqCst);
+pub fn overlay_drag(app: AppHandle, active: bool) {
+    crate::overlay::drag(&app, active);
 }
 
 #[tauri::command(rename_all = "snake_case")]

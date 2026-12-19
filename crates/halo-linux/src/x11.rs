@@ -502,3 +502,24 @@ pub fn wait_modifiers_released(max_ms: u64) {
 pub fn active_window() -> Option<ActiveWindow> {
     with_injector(|i| Ok(i.active_window())).ok().flatten()
 }
+
+/// The global pointer, for dragging the pill: once its window is only as big
+/// as the pill, the pointer leaves it mid-drag and the page stops seeing it.
+pub struct Pointer {
+    conn: RustConnection,
+    root: Window,
+}
+
+impl Pointer {
+    pub fn open() -> Option<Pointer> {
+        let (conn, screen) = RustConnection::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen)?.root;
+        Some(Pointer { conn, root })
+    }
+
+    /// (root x, root y, left button down) in X pixels.
+    pub fn query(&self) -> Option<(i32, i32, bool)> {
+        let r = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        Some((r.root_x as i32, r.root_y as i32, u16::from(r.mask) & u16::from(KeyButMask::BUTTON1) != 0))
+    }
+}

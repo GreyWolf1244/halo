@@ -37,8 +37,11 @@ const AW = () => (tight() ? V.aw : innerWidth);
 const AH = () => (tight() ? V.ah : innerHeight);
 // Room around the pill inside a tight window for its few-px edge glow.
 const PAD = () => (tight() && V.alpha ? 4 : 0);
-// Pointer in work-area coordinates (a tight window moves under the cursor).
-const pt = (e) => (tight() ? { x: e.screenX - V.ax, y: e.screenY - V.ay } : { x: e.clientX, y: e.clientY });
+// Pointer in work-area coordinates. A tight window sits at box (bx, by).
+// Mid-drag the cursor leaves a tight window, so Halo follows the global
+// pointer instead (halo://pointer) and the page's own events are ignored.
+let bx = 0, by = 0;
+const pt = (e) => (tight() ? { x: bx + e.clientX, y: by + e.clientY } : { x: e.clientX, y: e.clientY });
 function setMode(info) {
   if (!info || !info.mode) return;
   V.mode = info.mode; V.alpha = info.alpha !== false;
@@ -84,6 +87,7 @@ function apply() {
     const f = { x: ox, y: oy, w: fw, h: fh, shapes: shapes.map((q) => q.map((v) => Math.round(v))) };
     const key = JSON.stringify(f);
     if (key !== lastFrame) { lastFrame = key; call('overlay_frame', f).catch(() => {}); }
+    bx = ox; by = oy;
   }
   pill.style.transform = `translate(${x - ox}px, ${y - oy}px)`;
   if (b) bubble.style.transform = `translate(${b.x - ox}px, ${b.y - oy}px)`;
@@ -274,19 +278,26 @@ pill.addEventListener('pointerdown', (e) => {
   pill.setPointerCapture(e.pointerId);
   const p = pt(e);
   S.drag = { sx: p.x, sy: p.y, ox: p.x - X.value, oy: p.y - Y.value, moved: false, mode: 'slide' };
+  S.lastP = null;
   call('overlay_drag', { active: true }).catch(() => {});
   pill.classList.add('lifted');
   Sc.set(1.04, { stiffness: 500, damping: 24 });
 });
 
-pill.addEventListener('pointermove', (e) => {
+pill.addEventListener('pointermove', (e) => { if (!tight()) dragMove(pt(e)); });
+on('halo://pointer', (p) => {
+  if (!tight() || !S.drag) return;
+  S.lastP = p;
+  if (p.down) dragMove(p); else endDrag(p);
+});
+
+function dragMove(p) {
   const d = S.drag; if (!d) return;
-  const p = pt(e);
   const dx = p.x - d.sx, dy = p.y - d.sy;
   if (!d.moved && Math.hypot(dx, dy) < 5) return;
   d.moved = true;
   const away = edgeDist(S.edge, p.x, p.y) > ZONE + (vertical() ? Wd.value : Ht.value);
-  if (d.mode === 'slide' && away) enterOrb(e);
+  if (d.mode === 'slide' && away) enterOrb();
   if (d.mode === 'slide') {
     // Sliding along the same edge: no morph, just follow along it.
     S.pos = edgePos(S.edge, p.x - d.ox + Wd.value / 2, p.y - d.oy + Ht.value / 2, AW(), AH());
@@ -295,9 +306,9 @@ pill.addEventListener('pointermove', (e) => {
     X.set(p.x - 32, { stiffness: 700, damping: 40 }); Y.set(p.y - 32, { stiffness: 700, damping: 40 });
     showEdgeGlow(nearestEdge(p.x, p.y, AW(), AH()));
   }
-});
+}
 
-function enterOrb(e) {
+function enterOrb() {
   S.drag.mode = 'orb';
   inner.classList.add('fade');
   setTimeout(() => { if (S.drag?.mode === 'orb') pill.classList.add('orbmode'); }, motion.reduced ? 0 : 110);
@@ -322,7 +333,8 @@ function showEdgeGlow(edge) {
   glow.classList.add('on');
 }
 
-function endDrag(e) {
+// p: the pointer in work-area coordinates when the button went up.
+function endDrag(p) {
   const d = S.drag; if (!d) return;
   S.drag = null;
   pill.classList.remove('lifted');
@@ -330,7 +342,7 @@ function endDrag(e) {
   call('overlay_drag', { active: false }).catch(() => {});
   if (!d.moved) { call('dictate_toggle').catch(() => {}); return; }
   if (d.mode === 'orb') {
-    const p = pt(e), cx = p.x, cy = p.y;
+    const cx = p.x, cy = p.y;
     const edge = nearestEdge(cx, cy, AW(), AH());
     const pos = edgePos(edge, cx, cy, AW(), AH());
     const changed = (edge === 'left' || edge === 'right') !== vertical();
@@ -352,8 +364,8 @@ function endDrag(e) {
   }
   call('overlay_save_pos', { edge: S.edge, pos: S.pos }).catch(() => {});
 }
-pill.addEventListener('pointerup', endDrag);
-pill.addEventListener('pointercancel', endDrag);
+pill.addEventListener('pointerup', (e) => endDrag(tight() && S.lastP ? S.lastP : pt(e)));
+pill.addEventListener('pointercancel', (e) => endDrag(tight() && S.lastP ? S.lastP : pt(e)));
 pill.title = '';
 
 // ---------------------------------------------------------------- settings & boot

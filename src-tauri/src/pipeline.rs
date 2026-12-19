@@ -1,0 +1,571 @@
+//! The dictation session and the layered pipeline:
+//! record (live level, partial words, live speaker chip) ->
+//! 1 Parakeet -> 2 speaker ID -> voice commands + vocabulary ->
+//! 3 LLM cleanup -> 4 punctuation/grammar check -> 5 smart insert -> history.
+//! Every layer is timed; layers 2-5 can be switched off in Settings.
+
+use crate::audio::{self, Recorder};
+use crate::db::{Dictation, Latency, Speaker};
+use crate::{models, now_ms, tray, AppState};
+use halo_core::field::{self, FieldKind, InsertMethod, Target};
+use halo_core::text::{self, CustomCommand, Replacement, Style};
+use halo_core::voice;
+use halo_win::HotkeyEvent;
+use serde::Serialize;
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+
+pub struct Session {
+    rec: Recorder,
+    started: Instant,
+    stop: Arc<AtomicBool>,
+    target: Target,
+    latched: bool,
+    live_speaker: Arc<Mutex<Option<(i64, u8)>>>,
+}
+
+fn emit<S: Serialize + Clone>(app: &AppHandle, ev: &str, payload: S) {
+    let _ = app.emit(ev, payload);
+}
+
+fn state(app: &AppHandle, phase: &str, extra: serde_json::Value) {
+    let mut v = json!({ "phase": phase });
+    if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+        for (k, x) in e {
+            o.insert(k.clone(), x.clone());
+        }
+    }
+    emit(app, "halo://state", v);
+}
+
+fn stage(app: &AppHandle, name: &str, status: &str, ms: Option<u32>) {
+    emit(app, "halo://stage", json!({ "stage": name, "status": status, "ms": ms }));
+}
+
+pub fn error(app: &AppHandle, reason: &str, detail: &str, soft: bool) {
+    state(app, "error", json!({ "reason": reason, "detail": detail, "soft": soft }));
+    tray::set_listening(app, false);
+}
+
+fn kind_str(k: FieldKind) -> &'static str {
+    match k {
+        FieldKind::Search => "search",
+        FieldKind::AddressBar => "address_bar",
+        FieldKind::RichEditor => "rich",
+        FieldKind::Terminal => "terminal",
+        FieldKind::Text => "text",
+        FieldKind::Password => "password",
+        FieldKind::NoTarget => "none",
+    }
+}
+
+fn method_str(m: InsertMethod) -> &'static str {
+    match m {
+        InsertMethod::Type => "typed",
+        InsertMethod::Paste => "pasted",
+        InsertMethod::Clipboard => "clipboard",
+    }
+}
+
+fn target_json(t: &Target) -> serde_json::Value {
+    json!({ "kind": kind_str(t.kind), "app": t.app, "app_key": t.app_key, "host": t.host, "method": method_str(t.method) })
+}
+
+// ------------------------------------------------------------------ hotkey
+
+pub fn on_hotkey(app: &AppHandle, ev: HotkeyEvent) {
+    let st = app.state::<AppState>();
+    match ev {
+        HotkeyEvent::Captured { vk, mods } => {
+            let label = halo_win::keys::label(vk, mods);
+            let mut s = st.settings.lock().unwrap();
+            s.hotkey_vk = vk;
+            s.hotkey_mods = mods;
+            let _ = s.save(&st.settings_path);
+            if !s.paused {
+                halo_win::set_hotkey(vk, mods);
+            }
+            drop(s);
+            emit(app, "halo://hotkey", json!({ "vk": vk, "mods": mods, "label": label }));
+        }
+        HotkeyEvent::Cancel => cancel(app),
+        HotkeyEvent::Down => {
+            let (mode, paused) = {
+                let s = st.settings.lock().unwrap();
+                (s.mode.clone(), s.paused)
+            };
+            if paused {
+                return;
+            }
+            let active = st.session.lock().unwrap().as_ref().map(|s| s.latched).is_some();
+            if active {
+                let latched = st.session.lock().unwrap().as_ref().map(|s| s.latched).unwrap_or(false);
+                if mode == "toggle" || latched {
+                    stop_and_process(app);
+                }
+            } else if !st.busy.load(Ordering::SeqCst) {
+                start(app);
+            }
+        }
+        HotkeyEvent::Up => {
+            let mode = st.settings.lock().unwrap().mode.clone();
+            if mode != "hold" {
+                return;
+            }
+            let mut g = st.session.lock().unwrap();
+            let Some(sess) = g.as_mut() else { return };
+            if sess.latched {
+                return;
+            }
+            if sess.started.elapsed() < Duration::from_millis(300) {
+                // A quick tap latches hands-free dictation; the next press stops it.
+                sess.latched = true;
+                drop(g);
+                state(app, "listening", json!({ "latched": true }));
+                return;
+            }
+            drop(g);
+            stop_and_process(app);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ session
+
+pub fn start(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if !models::is_ready(&st.models_dir, &models::STT) {
+        error(app, "Speech model not downloaded", "Open Halo > Models to download Parakeet", false);
+        crate::show_main(app, Some("models"));
+        return;
+    }
+    let settings = st.settings.lock().unwrap().clone();
+    let focus = halo_win::focus_info();
+    let mut target = field::classify(&focus, false);
+    if !settings.layers.smart_insert {
+        target.kind = FieldKind::Text;
+    }
+    let rec = match Recorder::start(settings.mic.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            error(app, "Microphone unavailable", &e, false);
+            return;
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let live = rec.live.clone();
+    let live_speaker = Arc::new(Mutex::new(None));
+    *st.session.lock().unwrap() = Some(Session { rec, started: Instant::now(), stop: stop.clone(), target: target.clone(), latched: false, live_speaker: live_speaker.clone() });
+    halo_win::set_active(true);
+    tray::set_listening(app, true);
+    state(app, "listening", json!({ "target": target_json(&target), "latched": false }));
+
+    // Level meter, 30 fps.
+    {
+        let app = app.clone();
+        let stop = stop.clone();
+        let live = live.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                emit(&app, "halo://level", live.level(60));
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+    }
+    // Live partial words + speaker chip.
+    {
+        let app = app.clone();
+        let stop = stop.clone();
+        let speaker_on = settings.layers.speaker && settings.auto_speaker;
+        std::thread::spawn(move || {
+            let st = app.state::<AppState>();
+            let mut last_text = String::new();
+            let mut last_spk = Instant::now() - Duration::from_secs(10);
+            std::thread::sleep(Duration::from_millis(500));
+            while !stop.load(Ordering::SeqCst) {
+                let secs = live.seconds();
+                if st.stt.is_loaded() {
+                    let snap = live.snapshot_16k(12.0);
+                    if let Some(t) = st.stt.try_transcribe(&snap) {
+                        if !t.is_empty() && t != last_text && !stop.load(Ordering::SeqCst) {
+                            last_text = t.clone();
+                            emit(&app, "halo://partial", json!({ "text": t, "clipped": secs > 12.0 }));
+                        }
+                    }
+                }
+                if speaker_on && secs >= 1.6 && last_spk.elapsed() > Duration::from_millis(2500) && st.spk.is_loaded() {
+                    last_spk = Instant::now();
+                    let snap = live.snapshot_16k(6.0);
+                    if let Some(e) = st.spk.try_embed(&snap) {
+                        let speakers = st.db.lock().unwrap().speakers();
+                        let cents: Vec<Vec<f32>> = speakers.iter().map(|s| s.centroid.clone()).collect();
+                        match voice::best_match(&e, &cents) {
+                            Some(m) => {
+                                let s = &speakers[m.index];
+                                *live_speaker.lock().unwrap() = Some((s.id, m.confidence));
+                                emit(&app, "halo://speaker", json!({ "id": s.id, "name": s.name, "color": s.color, "confidence": m.confidence, "known": true }));
+                            }
+                            None if !speakers.is_empty() => {
+                                emit(&app, "halo://speaker", json!({ "id": null, "name": "New voice", "color": "#ffcf6b", "confidence": 0, "known": false }));
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(650));
+            }
+        });
+    }
+}
+
+pub fn cancel(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let sess = st.session.lock().unwrap().take();
+    halo_win::set_active(false);
+    tray::set_listening(app, false);
+    if let Some(s) = sess {
+        s.stop.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let _ = s.rec.stop();
+        });
+    }
+    state(app, "idle", json!({ "cancelled": true }));
+}
+
+pub fn stop_and_process(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let Some(sess) = st.session.lock().unwrap().take() else { return };
+    sess.stop.store(true, Ordering::SeqCst);
+    halo_win::set_active(false);
+    tray::set_listening(app, false);
+    let duration_ms = sess.started.elapsed().as_millis() as u32;
+    st.busy.store(true, Ordering::SeqCst);
+    state(app, "polishing", json!({}));
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let st = app.state::<AppState>();
+        let live_spk = *sess.live_speaker.lock().unwrap();
+        let target = sess.target.clone();
+        let res = match sess.rec.stop() {
+            Ok(samples) => process(&app, samples, duration_ms, target, live_spk),
+            Err(e) => Err(("Microphone error".to_string(), e)),
+        };
+        if let Err((reason, detail)) = res {
+            error(&app, &reason, &detail, false);
+        }
+        st.busy.store(false, Ordering::SeqCst);
+    });
+}
+
+// ------------------------------------------------------------------ pipeline
+
+struct Dict {
+    vocab: Vec<String>,
+    replacements: Vec<Replacement>,
+    snippets: Vec<Replacement>,
+    commands: Vec<CustomCommand>,
+    ids: Vec<i64>,
+}
+
+fn load_dict(st: &AppState, speaker: Option<i64>) -> Dict {
+    let all = st.db.lock().unwrap().dictionary();
+    let mut d = Dict { vocab: vec![], replacements: vec![], snippets: vec![], commands: vec![], ids: vec![] };
+    for e in all.into_iter().filter(|e| e.enabled && (e.speaker_id.is_none() || e.speaker_id == speaker)) {
+        match e.kind.as_str() {
+            "word" => d.vocab.push(e.key),
+            "replace" => d.replacements.push(Replacement { from: e.key, to: e.value }),
+            "snippet" => d.snippets.push(Replacement { from: e.key, to: e.value }),
+            "command" => d.commands.push(CustomCommand { phrase: e.key, output: e.value }),
+            _ => continue,
+        }
+        d.ids.push(e.id);
+    }
+    d
+}
+
+pub fn style_for(settings: &crate::settings::Settings, app_key: &str, speaker: Option<&Speaker>) -> Style {
+    if let Some(s) = speaker {
+        if s.style != "auto" && !s.style.is_empty() {
+            return Style::parse(&s.style);
+        }
+    }
+    Style::parse(settings.app_styles.get(app_key).unwrap_or(&settings.default_style))
+}
+
+fn ms(t: Instant) -> u32 {
+    t.elapsed().as_millis() as u32
+}
+
+type PResult = Result<(), (String, String)>;
+
+fn process(app: &AppHandle, samples: Vec<f32>, duration_ms: u32, start_target: Target, live_spk: Option<(i64, u8)>) -> PResult {
+    let st = app.state::<AppState>();
+    let settings = st.settings.lock().unwrap().clone();
+    let t0 = Instant::now();
+    let mut lat = Latency::default();
+
+    // 1. Speech -> text
+    stage(app, "transcribe", "active", None);
+    let t = Instant::now();
+    let raw = st.stt.transcribe(&samples).map_err(|e| ("Couldn't transcribe".to_string(), e))?;
+    lat.stt = Some(ms(t));
+    stage(app, "transcribe", "done", lat.stt);
+    if raw.trim().is_empty() {
+        error(app, "Didn't catch that", "Hold the key a little longer and speak up", true);
+        return Ok(());
+    }
+
+    // 2. Who is talking
+    let mut speaker: Option<Speaker> = None;
+    let mut speaker_conf = 0u8;
+    let mut embedding: Option<Vec<f32>> = None;
+    let speakers = st.db.lock().unwrap().speakers();
+    if settings.layers.speaker && models::is_ready(&st.models_dir, &models::SPEAKER) && !speakers.is_empty() {
+        stage(app, "speaker", "active", None);
+        let t = Instant::now();
+        let tail = &samples[samples.len().saturating_sub(16_000 * 30)..];
+        if let Ok(Some(e)) = st.spk.embed(tail) {
+            let cents: Vec<Vec<f32>> = speakers.iter().map(|s| s.centroid.clone()).collect();
+            if let Some(m) = voice::best_match(&e, &cents) {
+                if m.confident {
+                    let mut s = speakers[m.index].clone();
+                    speaker_conf = m.confidence;
+                    if m.score >= voice::ADAPT {
+                        // Adapt: the profile slowly follows the voice it hears.
+                        s.centroid = voice::adapt(&s.centroid, &e, s.samples, 50);
+                        s.samples += 1;
+                    }
+                    s.learned_secs += duration_ms as f64 / 1000.0;
+                    st.db.lock().unwrap().update_speaker_voice(s.id, &s.centroid, s.samples, s.learned_secs, now_ms());
+                    speaker = Some(s);
+                }
+            }
+            embedding = Some(e);
+        }
+        lat.speaker = Some(ms(t));
+        stage(app, "speaker", "done", lat.speaker);
+    } else if let Some((id, conf)) = live_spk {
+        speaker = speakers.iter().find(|s| s.id == id).cloned();
+        speaker_conf = conf;
+    } else if speakers.len() == 1 && !settings.layers.speaker {
+        speaker = speakers.first().cloned();
+    }
+
+    // Voice commands + vocabulary (custom words and this speaker's learned fixes).
+    let dict = load_dict(&st, speaker.as_ref().map(|s| s.id));
+    let cmd = text::apply_voice_commands(&raw, &dict.commands);
+    let learned: HashMap<String, String> = speaker.as_ref().map(|s| s.corrections.iter().cloned().collect()).unwrap_or_default();
+    let (mut working, _vocab_fixes) = text::correct_vocabulary(&cmd.text, &dict.vocab, &learned);
+    let style = style_for(&settings, &start_target.app_key, speaker.as_ref());
+
+    // 3. Cleanup
+    let cleanup_on = settings.layers.cleanup && style != Style::Verbatim;
+    let llm_ready = models::is_ready(&st.models_dir, models::llm_for(&settings.llm_size));
+    if cleanup_on && !working.trim().is_empty() {
+        stage(app, "clean", "active", None);
+        let t = Instant::now();
+        if llm_ready {
+            let fixes: Vec<(String, String)> = speaker.as_ref().map(|s| s.corrections.clone()).unwrap_or_default();
+            let req = crate::llm::Request { text: &working, style, app: &start_target.app, vocab: &dict.vocab, fixes: &fixes };
+            match st.llm.cleanup(&req) {
+                Ok(c) => working = c,
+                Err(e) => eprintln!("[halo] cleanup: {e}"),
+            }
+        }
+        working = text::strip_fillers(&working);
+        lat.clean = Some(ms(t));
+        stage(app, "clean", "done", lat.clean);
+    } else {
+        stage(app, "clean", "skipped", None);
+    }
+    let cleaned = working.clone();
+
+    // 4. Punctuation & grammar
+    if settings.layers.grammar {
+        stage(app, "check", "active", None);
+        let t = Instant::now();
+        working = text::grammar_check(&working, style).text;
+        lat.check = Some(ms(t));
+        stage(app, "check", "done", lat.check);
+    } else {
+        stage(app, "check", "skipped", None);
+    }
+    working = text::restore_caps(&working, &cmd.caps);
+    working = text::apply_replacements(&working, &dict.replacements);
+    let (expanded, _n) = text::expand_snippets(&working, &dict.snippets);
+    let mut final_text = expanded.trim_matches(' ').to_string();
+    if final_text.trim().is_empty() {
+        state(app, "idle", json!({ "scratched": true }));
+        return Ok(());
+    }
+
+    // 5. Insert
+    stage(app, "insert", "active", None);
+    let t = Instant::now();
+    let focus = halo_win::focus_info();
+    let mut target = field::classify(&focus, final_text.chars().count() > field::LONG_TEXT_CHARS);
+    if !settings.layers.smart_insert {
+        target.kind = FieldKind::Text;
+        target.method = if final_text.chars().count() > field::LONG_TEXT_CHARS { InsertMethod::Paste } else { InsertMethod::Type };
+    }
+    if matches!(target.kind, FieldKind::Search | FieldKind::AddressBar) {
+        final_text = text::search_text(&final_text, settings.search_mode, &dict.vocab);
+    }
+    halo_win::wait_modifiers_released(800);
+    std::thread::sleep(Duration::from_millis(40));
+    let mut inserted_ok = true;
+    let mut fail_reason = String::new();
+    let result = match target.method {
+        InsertMethod::Type => halo_win::type_text(&final_text, target.soft_newlines).or_else(|_| {
+            target.method = InsertMethod::Paste;
+            halo_win::paste_text(&final_text, settings.restore_clipboard)
+        }),
+        InsertMethod::Paste => halo_win::paste_text(&final_text, settings.restore_clipboard),
+        InsertMethod::Clipboard => {
+            inserted_ok = false;
+            fail_reason = if target.kind == FieldKind::Password { "Halo won't type into password fields".into() } else { "No text box selected".into() };
+            halo_win::copy_text(&final_text)
+        }
+    };
+    if let Err(e) = result {
+        inserted_ok = false;
+        fail_reason = e;
+        target.method = InsertMethod::Clipboard;
+        let _ = halo_win::copy_text(&final_text);
+    }
+    lat.insert = Some(ms(t));
+    lat.total = ms(t0);
+    stage(app, "insert", if inserted_ok { "done" } else { "failed" }, lat.insert);
+
+    // History
+    let words = text::word_count(&final_text) as u32;
+    let fillers = text::removed_fillers(&raw, &cleaned);
+    let d = Dictation {
+        id: 0,
+        ts: now_ms(),
+        app: target.app.clone(),
+        app_key: target.app_key.clone(),
+        host: target.host.clone(),
+        exe: focus.exe.clone(),
+        title: focus.window_title.chars().take(160).collect(),
+        kind: kind_str(target.kind).into(),
+        method: method_str(target.method).into(),
+        speaker_id: speaker.as_ref().map(|s| s.id),
+        speaker: speaker.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
+        speaker_conf,
+        raw: raw.clone(),
+        cleaned: cleaned.clone(),
+        final_text: final_text.clone(),
+        words,
+        duration_ms,
+        latency: lat.clone(),
+        fillers,
+        change_rate: text::change_rate(&raw, &final_text),
+        edited_text: None,
+        edited_words: None,
+        audio: false,
+        style: format!("{style:?}").to_lowercase(),
+        commands: cmd.fired.clone(),
+    };
+    let id = st.db.lock().unwrap().insert_dictation(&d).unwrap_or(0);
+    st.db.lock().unwrap().dict_used(&dict.ids);
+    *st.last_latency.lock().unwrap() = lat.clone();
+    if settings.keep_audio && id > 0 {
+        let path = st.audio_dir.join(format!("{id}.wav"));
+        if audio::write_wav(&path, &samples).is_ok() {
+            st.db.lock().unwrap().set_audio(id, true);
+        }
+    }
+    // Unknown voice: remember it so it can be named on the Speakers page.
+    if speaker.is_none() {
+        if let Some(e) = embedding {
+            let db = st.db.lock().unwrap();
+            let unknowns = db.unknowns();
+            let cents: Vec<Vec<f32>> = unknowns.iter().map(|u| u.centroid.clone()).collect();
+            match voice::best_match(&e, &cents).filter(|m| m.score >= 0.55) {
+                Some(m) => {
+                    let u = &unknowns[m.index];
+                    db.upsert_unknown(Some(u.id), &voice::adapt(&u.centroid, &e, u.count, 20), u.count + 1, now_ms(), id);
+                }
+                None => db.upsert_unknown(None, &voice::normalize(&e), 1, now_ms(), id),
+            }
+            drop(db);
+            emit(app, "halo://unknown-voice", json!({ "dictation": id }));
+        }
+    }
+    let mut saved = d;
+    saved.id = id;
+    emit(app, "halo://dictation", &saved);
+    if inserted_ok {
+        state(
+            app,
+            "inserted",
+            json!({ "app": target.app, "kind": kind_str(target.kind), "method": method_str(target.method), "words": words, "ms": lat.total, "speaker": saved.speaker, "text": final_text }),
+        );
+    } else {
+        error(app, &fail_reason, "Copied to clipboard instead", false);
+    }
+    Ok(())
+}
+
+/// Re-run cleanup on a history item's raw text with another style.
+pub fn reclean(app: &AppHandle, id: i64, style: Style) -> Result<Dictation, String> {
+    let st = app.state::<AppState>();
+    let d = st.db.lock().unwrap().get_dictation(id).ok_or("Not found")?;
+    let settings = st.settings.lock().unwrap().clone();
+    let speaker = d.speaker_id.and_then(|s| st.db.lock().unwrap().speaker(s));
+    let dict = load_dict(&st, d.speaker_id);
+    let cmd = text::apply_voice_commands(&d.raw, &dict.commands);
+    let learned: HashMap<String, String> = speaker.as_ref().map(|s| s.corrections.iter().cloned().collect()).unwrap_or_default();
+    let (mut w, _) = text::correct_vocabulary(&cmd.text, &dict.vocab, &learned);
+    if style != Style::Verbatim {
+        if models::is_ready(&st.models_dir, models::llm_for(&settings.llm_size)) {
+            let fixes = speaker.as_ref().map(|s| s.corrections.clone()).unwrap_or_default();
+            let req = crate::llm::Request { text: &w, style, app: &d.app, vocab: &dict.vocab, fixes: &fixes };
+            if let Ok(c) = st.llm.cleanup(&req) {
+                w = c;
+            }
+        }
+        w = text::strip_fillers(&w);
+    }
+    let cleaned = w.clone();
+    w = text::grammar_check(&w, style).text;
+    w = text::restore_caps(&w, &cmd.caps);
+    w = text::apply_replacements(&w, &dict.replacements);
+    let (w, _) = text::expand_snippets(&w, &dict.snippets);
+    let w = if d.kind == "search" || d.kind == "address_bar" { text::search_text(&w, settings.search_mode, &dict.vocab) } else { w };
+    let rate = text::change_rate(&d.raw, &w);
+    let style_s = format!("{style:?}").to_lowercase();
+    st.db.lock().unwrap().update_cleaned(id, &cleaned, &w, &style_s, rate)?;
+    st.db.lock().unwrap().get_dictation(id).ok_or_else(|| "Not found".into())
+}
+
+/// Hide Halo, wait for focus to land back in the previous app, then insert.
+pub fn reinsert(app: &AppHandle, text_: String) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.minimize();
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(450));
+        let focus = halo_win::focus_info();
+        let target = field::classify(&focus, text_.chars().count() > field::LONG_TEXT_CHARS);
+        let restore = app.state::<AppState>().settings.lock().unwrap().restore_clipboard;
+        let r = match target.method {
+            InsertMethod::Type => halo_win::type_text(&text_, target.soft_newlines),
+            InsertMethod::Paste => halo_win::paste_text(&text_, restore),
+            InsertMethod::Clipboard => Err("No text box selected".into()),
+        };
+        match r {
+            Ok(()) => state(&app, "inserted", json!({ "app": target.app, "kind": kind_str(target.kind), "method": method_str(target.method), "words": text::word_count(&text_), "ms": 0 })),
+            Err(e) => {
+                let _ = halo_win::copy_text(&text_);
+                error(&app, &e, "Copied to clipboard instead", false);
+            }
+        }
+    });
+}

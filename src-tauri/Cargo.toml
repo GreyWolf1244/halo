@@ -1,0 +1,49 @@
+[package]
+name = "halo"
+version = "0.1.0"
+description = "Halo: hold a key, talk, and polished text appears where you're typing. Fully on-device."
+authors = ["Halo"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.80"
+
+[lib]
+name = "halo_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+halo-core = { path = "../crates/halo-core" }
+halo-win = { path = "../crates/halo-win" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Microphone capture
+cpal = "0.15"
+# Speech-to-text (Parakeet) and speaker embeddings (3D-Speaker ERes2Net) through sherpa-onnx.
+# Its build script downloads matching prebuilt static libraries (onnxruntime included).
+sherpa-onnx = "2.0.4"
+# Local LLM for the cleanup layer. No OpenMP so no extra runtime DLLs.
+llama-cpp-2 = { version = "0.1.161", default-features = false }
+# History, speakers, dictionary
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+base64 = "0.22"
+hound = "3.5"
+# Model downloads (resumable, verified)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
+sha2 = "0.10"
+bzip2 = "0.4"
+tar = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = 3
+strip = true
+codegen-units = 4

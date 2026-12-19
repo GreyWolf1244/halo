@@ -1,0 +1,16 @@
+{
+  "name": "halo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Halo: hold-to-dictate for Windows, fully on-device (Tauri 2)",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "test": "cargo test --manifest-path crates/halo-core/Cargo.toml && node scripts/test-ui.mjs",
+    "screens": "python3 scripts/screens.py"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

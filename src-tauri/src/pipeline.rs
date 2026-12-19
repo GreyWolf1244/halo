@@ -94,6 +94,7 @@ pub fn on_hotkey(app: &AppHandle, ev: HotkeyEvent) {
         }
         HotkeyEvent::Cancel => cancel(app),
         HotkeyEvent::Down => {
+            emit(app, "halo://key", json!({ "down": true }));
             let (mode, paused) = {
                 let s = st.settings.lock().unwrap();
                 (s.mode.clone(), s.paused)
@@ -112,6 +113,7 @@ pub fn on_hotkey(app: &AppHandle, ev: HotkeyEvent) {
             }
         }
         HotkeyEvent::Up => {
+            emit(app, "halo://key", json!({ "down": false }));
             let mode = st.settings.lock().unwrap().mode.clone();
             if mode != "hold" {
                 return;
@@ -139,6 +141,9 @@ pub fn on_hotkey(app: &AppHandle, ev: HotkeyEvent) {
 pub fn start(app: &AppHandle) {
     let st = app.state::<AppState>();
     if !models::is_ready(&st.models_dir, &models::STT) {
+        if !st.settings.lock().unwrap().onboarded {
+            return; // first-run key test: the onboarding page just watches halo://key
+        }
         error(app, "Speech model not downloaded", "Open Halo > Models to download Parakeet", false);
         crate::show_main(app, Some("models"));
         return;
@@ -541,7 +546,8 @@ pub fn reclean(app: &AppHandle, id: i64, style: Style) -> Result<Dictation, Stri
     let rate = text::change_rate(&d.raw, &w);
     let style_s = format!("{style:?}").to_lowercase();
     st.db.lock().unwrap().update_cleaned(id, &cleaned, &w, &style_s, rate)?;
-    st.db.lock().unwrap().get_dictation(id).ok_or_else(|| "Not found".into())
+    let d = st.db.lock().unwrap().get_dictation(id);
+    d.ok_or_else(|| "Not found".into())
 }
 
 /// Hide Halo, wait for focus to land back in the previous app, then insert.

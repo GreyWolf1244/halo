@@ -1,0 +1,124 @@
+/* The Halo pill. Geometry (x, y, width, height) is driven by JS springs;
+   everything inside animates with CSS. Clean glass: mostly opaque, the
+   smallest hint of blur. */
+html, body { background: transparent !important; overflow: hidden; }
+body.demo-bg {
+  background:
+    radial-gradient(60% 80% at 15% 20%, #2b2f8a 0%, transparent 60%),
+    radial-gradient(50% 70% at 85% 30%, #5b1f7a 0%, transparent 60%),
+    radial-gradient(60% 70% at 60% 100%, #0d5a63 0%, transparent 60%),
+    linear-gradient(160deg, #0c0f24, #141030 60%, #0a1420) !important;
+}
+:root[data-theme="light"] body.demo-bg { background: radial-gradient(60% 80% at 15% 20%, #c9d4ff 0%, transparent 60%), radial-gradient(50% 70% at 85% 30%, #ecd1ff 0%, transparent 60%), linear-gradient(160deg, #eef1fb, #f4eefc) !important; }
+.demo-win { position: absolute; border-radius: 10px; background: rgba(240, 242, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.08); }
+.demo-win::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 26px; border-bottom: 1px solid rgba(255,255,255,.06); background: rgba(255,255,255,.04); border-radius: 10px 10px 0 0; }
+.demo-win i { position: absolute; left: 24px; height: 7px; border-radius: 4px; background: rgba(255, 255, 255, 0.12); }
+
+.pill {
+  position: absolute; left: 0; top: 0; will-change: transform, width, height;
+  display: flex; align-items: center; overflow: hidden; cursor: grab;
+  background: linear-gradient(180deg, rgba(38, 41, 68, 0.9), rgba(20, 22, 38, 0.92));
+  backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 34px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  color: #eef0ff; transition: box-shadow 260ms ease, background 260ms ease, opacity 260ms ease, border-color 260ms;
+  touch-action: none; user-select: none;
+}
+:root[data-theme="light"] .pill { background: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(244, 245, 252, 0.95)); border-color: rgba(20, 24, 60, 0.12); color: #171a33; box-shadow: 0 10px 30px rgba(30, 34, 80, 0.18), inset 0 1px 0 #fff; }
+.pill.glow { box-shadow: 0 10px 34px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 0 calc(18px + var(--lvl, 0) * 24px) color-mix(in srgb, var(--a1) 30%, transparent), 0 0 calc(40px + var(--lvl, 0) * 40px) color-mix(in srgb, var(--a2) 20%, transparent); }
+.pill.lifted { box-shadow: 0 22px 50px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.16); cursor: grabbing; }
+.pill.idle { opacity: 0.72; }
+.pill.idle:hover { opacity: 1; }
+.pill.hidden { opacity: 0; pointer-events: none; }
+.pill.err { border-color: rgba(255, 107, 125, 0.45); }
+.pill.polish::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  background: linear-gradient(100deg, transparent 20%, color-mix(in srgb, var(--a1) 16%, transparent) 40%, color-mix(in srgb, var(--a2) 16%, transparent) 55%, transparent 75%);
+  background-size: 200% 100%; animation: shimmer 1.4s linear infinite; }
+.pill.shake { animation: shake 420ms cubic-bezier(.36,.07,.19,.97) both; }
+@keyframes shake { 10%, 90% { translate: -2px 0; } 20%, 80% { translate: 4px 0; } 30%, 50%, 70% { translate: -7px 0; } 40%, 60% { translate: 7px 0; } }
+
+.inner { display: flex; align-items: center; gap: 12px; padding: 0 16px 0 9px; white-space: nowrap; width: max-content; height: 100%; transition: opacity 150ms ease; }
+.v .inner { flex-direction: column; padding: 10px 0 12px; gap: 10px; width: 100%; height: max-content; justify-content: flex-start; }
+.inner.fade { opacity: 0; }
+.inner > * { animation: rise 420ms var(--spring) both; animation-delay: calc(var(--i, 0) * 45ms); }
+.v .inner > * { animation-name: fade-in; }
+
+.mic { width: 38px; height: 38px; border-radius: 50%; flex: none; display: grid; place-items: center;
+  background: radial-gradient(circle at 35% 30%, var(--a1), var(--a1-strong) 45%, var(--a2-strong) 100%);
+  box-shadow: 0 0 0 calc(4px + var(--lvl, 0) * 7px) color-mix(in srgb, var(--a1) 16%, transparent), 0 0 calc(12px + var(--lvl, 0) * 18px) color-mix(in srgb, var(--a1) 60%, transparent);
+  transition: box-shadow 80ms linear, transform 300ms var(--spring); }
+.mic svg { width: 18px; height: 18px; }
+.mic.dim { background: rgba(255, 255, 255, 0.1); box-shadow: none; }
+:root[data-theme="light"] .mic.dim { background: rgba(20, 24, 60, 0.08); }
+.mic.ok { background: radial-gradient(circle at 35% 30%, #8dfbe7, #2ec9b0); box-shadow: 0 0 18px rgba(46, 230, 197, 0.55); animation: pop 520ms var(--spring) both; }
+.mic.bad { background: radial-gradient(circle at 35% 30%, #ff9aa6, #ff5c6c); box-shadow: 0 0 18px rgba(255, 92, 108, 0.5); color: #2a0a10; font-weight: 900; font-size: 18px; }
+.mic.small { width: 30px; height: 30px; }
+.mic.small svg { width: 14px; height: 14px; }
+
+.wave { display: flex; align-items: center; gap: 3px; height: 34px; }
+.wave i { display: block; width: 3px; height: 4px; border-radius: 3px; background: linear-gradient(180deg, var(--a1), var(--a2)); transition: height 90ms linear; }
+.v .wave { flex-direction: column; height: auto; width: 34px; gap: 3px; }
+.v .wave i { height: 3px; width: 4px; transition: width 90ms linear; }
+
+.t { font-size: 13px; font-weight: 600; color: rgba(238, 240, 255, 0.6); font-variant-numeric: tabular-nums; }
+:root[data-theme="light"] .t { color: rgba(23, 26, 51, 0.55); }
+.words { max-width: 360px; overflow: hidden; font-size: 14px; font-weight: 550; letter-spacing: .005em;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 36px); mask-image: linear-gradient(90deg, transparent 0, #000 36px); direction: rtl; text-align: left; }
+.words span { direction: ltr; unicode-bidi: plaintext; }
+.words .new { display: inline-block; animation: rise 320ms var(--spring) both; }
+.chip { display: flex; align-items: center; gap: 6px; padding: 3px 10px 3px 3px; border-radius: 999px; background: rgba(255, 255, 255, 0.09); border: 1px solid rgba(255, 255, 255, 0.1); font-size: 12px; font-weight: 650; }
+:root[data-theme="light"] .chip { background: rgba(20, 24, 60, 0.05); border-color: rgba(20, 24, 60, 0.08); }
+.av { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 800; color: #0b0d1a; background: linear-gradient(135deg, #ffcf6b, #ff8a5c); flex: none; }
+.badge { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 650; }
+.badge.search { background: rgba(255, 207, 107, 0.12); border: 1px solid rgba(255, 207, 107, 0.35); color: #ffd98a; }
+.badge.docs { background: rgba(75, 141, 248, 0.16); border: 1px solid rgba(75, 141, 248, 0.32); color: #a9c8ff; }
+.badge.app { background: rgba(255, 255, 255, 0.08); color: inherit; }
+.badge.lock { background: color-mix(in srgb, var(--a1) 14%, transparent); color: var(--a1); }
+.docs-ic { width: 13px; height: 16px; border-radius: 2px; background: #4b8df8; position: relative; flex: none; }
+.docs-ic::after { content: ""; position: absolute; left: 2.5px; right: 2.5px; top: 5px; height: 1.6px; background: #fff; box-shadow: 0 3.2px 0 #fff, 0 6.4px 0 #fff; }
+
+.stages { display: flex; align-items: center; gap: 10px; font-size: 13.5px; font-weight: 650; }
+.stage { display: flex; align-items: center; gap: 7px; color: rgba(238, 240, 255, 0.45); transition: color 220ms; }
+:root[data-theme="light"] .stage { color: rgba(23, 26, 51, 0.4); }
+.stage.active, .stage.done { color: inherit; }
+.stage .s { width: 16px; height: 16px; border-radius: 50%; border: 2px solid currentColor; flex: none; display: grid; place-items: center; }
+.stage.done .s { background: var(--a1-strong); border-color: var(--a1-strong); animation: pop 420ms var(--spring) both; }
+.stage.done .s::after { content: ""; width: 6px; height: 3px; border-left: 2px solid #0b0d1a; border-bottom: 2px solid #0b0d1a; transform: rotate(-45deg) translate(1px, -1px); }
+.stage.active .s { border-color: var(--a2); border-right-color: transparent; animation: spin 700ms linear infinite; }
+.stage.skipped { text-decoration: line-through; opacity: .6; }
+.sep { width: 14px; height: 2px; border-radius: 1px; background: currentColor; opacity: 0.25; }
+.v .stages { flex-direction: column; gap: 8px; }
+.v .stage span { display: none; }
+
+.label { font-size: 15px; font-weight: 700; }
+.meta { font-size: 13px; font-weight: 600; color: rgba(238, 240, 255, 0.62); }
+:root[data-theme="light"] .meta { color: rgba(23, 26, 51, 0.55); }
+.errtxt { font-size: 13px; font-weight: 650; color: #ff8a98; }
+.chev { color: #ff8a98; font-weight: 900; font-size: 15px; animation: fade-in 300ms ease both; }
+
+/* Side bubble for the tall (left/right) pill. */
+.bubble { position: absolute; left: 0; top: 0; padding: 9px 14px; border-radius: 12px; font-size: 13.5px; font-weight: 600; max-width: 300px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: linear-gradient(180deg, rgba(38, 41, 68, 0.92), rgba(20, 22, 38, 0.94)); border: 1px solid rgba(255, 255, 255, 0.14); color: #eef0ff;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4); opacity: 0; transform: scale(0.96); transition: opacity 220ms ease, transform 420ms var(--spring); pointer-events: none; }
+.bubble.on { opacity: 1; transform: none; }
+:root[data-theme="light"] .bubble { background: #fff; color: #171a33; border-color: rgba(20, 24, 60, 0.12); box-shadow: 0 10px 30px rgba(30, 34, 80, 0.18); }
+
+/* Drag: ghost trail and the glowing target edge. */
+.ghost { position: absolute; left: 0; top: 0; width: 64px; height: 64px; border-radius: 50%; pointer-events: none; opacity: 0; transition: opacity 200ms;
+  background: radial-gradient(circle, color-mix(in srgb, var(--a1) 40%, transparent), transparent 70%); }
+.ghost.on { opacity: 1; }
+.edgeglow { position: absolute; pointer-events: none; opacity: 0; transition: opacity 220ms ease, left 260ms var(--spring), top 260ms var(--spring), width 260ms var(--spring), height 260ms var(--spring);
+  background: linear-gradient(90deg, transparent, var(--a1), var(--a2), transparent); border-radius: 3px; box-shadow: 0 0 18px var(--a1), 0 0 40px color-mix(in srgb, var(--a2) 60%, transparent); }
+.edgeglow.vert { background: linear-gradient(180deg, transparent, var(--a1), var(--a2), transparent); }
+.edgeglow.on { opacity: 0.95; }
+.idle-dot { width: 14px; height: 14px; border-radius: 50%; border: 2.5px solid transparent; flex: none;
+  background: linear-gradient(#16172b, #16172b) padding-box, linear-gradient(135deg, var(--a1), var(--a2)) border-box; }
+:root[data-theme="light"] .idle-dot { background: linear-gradient(#fff, #fff) padding-box, linear-gradient(135deg, var(--a1), var(--a2)) border-box; }
+.idle-bars { display: flex; gap: 3px; align-items: center; }
+.idle-bars i { width: 3px; height: 6px; border-radius: 2px; background: rgba(238, 240, 255, 0.35); }
+.v .idle-bars { flex-direction: column; }
+.v .idle-bars i { width: 6px; height: 3px; }
+
+/* Mid-drag: the pill becomes a lit 64px orb. */
+.pill.orbmode { background: radial-gradient(circle at 35% 30%, var(--a1), var(--a1-strong) 45%, var(--a2-strong) 100%); border-color: rgba(255,255,255,.3);
+  box-shadow: 0 16px 40px rgba(0,0,0,.45), 0 0 30px color-mix(in srgb, var(--a1) 55%, transparent), 0 0 70px color-mix(in srgb, var(--a2) 35%, transparent); }

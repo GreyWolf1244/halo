@@ -1,0 +1,104 @@
+/* Halo design tokens: clean, dark-first, the smallest hint of soft blur.
+   Accent pairs drive every gradient. Motion uses spring easings generated
+   in js/motion.js (--spring, --spring-soft); reduce-motion flattens them. */
+@font-face { font-family: "Inter"; src: url("../fonts/InterVariable.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+
+:root {
+  --a1: #5ff5dc; --a2: #9b7bff; --a1-strong: #2ec9b0; --a2-strong: #7b55f0;
+  --grad: linear-gradient(90deg, var(--a1), var(--a2));
+  --grad-strong: linear-gradient(90deg, var(--a1-strong), var(--a2-strong));
+  --font: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --win: rgba(19, 20, 38, 0.93);
+  --win-solid: #14152a;
+  --panel: rgba(255, 255, 255, 0.032);
+  --panel-line: rgba(255, 255, 255, 0.06);
+  --card: rgba(255, 255, 255, 0.045);
+  --card-hover: rgba(255, 255, 255, 0.065);
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.14);
+  --text: #eef0ff;
+  --muted: rgba(238, 240, 255, 0.58);
+  --faint: rgba(238, 240, 255, 0.36);
+  --chip: rgba(255, 255, 255, 0.075);
+  --chip-on: rgba(255, 255, 255, 0.16);
+  --input: rgba(255, 255, 255, 0.055);
+  --shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+  --good: #5ff5dc; --warn: #ffcf6b; --bad: #ff6b7d;
+  --del-bg: rgba(255, 92, 108, 0.18); --del-fg: #ff9aa4;
+  --add-bg: rgba(46, 230, 197, 0.18); --add-fg: #7ef0dc;
+  --key-top: #3a3e63; --key-bot: #262944; --key-edge: #15172a;
+  --spring: cubic-bezier(0.2, 0.9, 0.25, 1.06);
+  --spring-soft: cubic-bezier(0.25, 0.85, 0.3, 1);
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --r: 14px;
+  color-scheme: dark;
+}
+:root[data-accent="ocean"] { --a1: #6fd6ff; --a2: #6f7dff; --a1-strong: #2fa9e0; --a2-strong: #4b55e8; }
+:root[data-accent="ember"] { --a1: #ffcf6b; --a2: #ff6f91; --a1-strong: #f2a93b; --a2-strong: #e8456d; }
+:root[data-accent="mono"]  { --a1: #e9ebf8; --a2: #9aa1c4; --a1-strong: #c9cde4; --a2-strong: #7880a8; }
+
+:root[data-theme="light"] {
+  --win: rgba(247, 248, 252, 0.95);
+  --win-solid: #f6f7fb;
+  --panel: rgba(255, 255, 255, 0.7);
+  --panel-line: rgba(20, 24, 60, 0.07);
+  --card: #ffffff;
+  --card-hover: #fbfbff;
+  --line: rgba(20, 24, 60, 0.09);
+  --line-strong: rgba(20, 24, 60, 0.16);
+  --text: #171a33;
+  --muted: rgba(23, 26, 51, 0.6);
+  --faint: rgba(23, 26, 51, 0.38);
+  --chip: rgba(20, 24, 60, 0.06);
+  --chip-on: rgba(20, 24, 60, 0.12);
+  --input: rgba(20, 24, 60, 0.045);
+  --shadow: 0 10px 30px rgba(30, 34, 80, 0.1);
+  --a1-strong: #12a892; --a2-strong: #6a45e6;
+  --add-fg: #0d8f7b; --del-fg: #d23a4c;
+  --key-top: #ffffff; --key-bot: #eef0f8; --key-edge: #cfd3e6;
+  color-scheme: light;
+}
+:root[data-theme="light"][data-accent="aurora"] { --a1: #20c7ad; --a2: #8a66ff; }
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  font-family: var(--font); color: var(--text); font-size: 14px; line-height: 1.4;
+  -webkit-font-smoothing: antialiased; background: transparent; overflow: hidden;
+  user-select: none; -webkit-user-select: none;
+}
+input, textarea, select, button { font: inherit; color: inherit; }
+button { background: none; border: 0; cursor: pointer; }
+::selection { background: color-mix(in srgb, var(--a2) 40%, transparent); }
+.selectable, textarea, input { user-select: text; -webkit-user-select: text; }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 10px; border: 3px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------------------------------------------------------------- motion */
+@keyframes appear { from { opacity: 0; transform: scale(0.96) translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes slide-in-r { from { opacity: 0; transform: translateX(26px); } to { opacity: 1; transform: none; } }
+@keyframes slide-in-l { from { opacity: 0; transform: translateX(-26px); } to { opacity: 1; transform: none; } }
+@keyframes slide-out-l { to { opacity: 0; transform: translateX(-18px); } }
+@keyframes slide-out-r { to { opacity: 0; transform: translateX(18px); } }
+@keyframes pop { 0% { transform: scale(0.6); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
+@keyframes grow-y { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+@keyframes grow-x { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes shimmer { from { background-position: -200% 0; } to { background-position: 200% 0; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes pulse-ring { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--a1) 45%, transparent); } 100% { box-shadow: 0 0 0 14px transparent; } }
+
+.appear { animation: appear 520ms var(--spring) both; }
+.rise { animation: rise 520ms var(--spring) both; }
+.stagger > * { animation: rise 560ms var(--spring) both; animation-delay: calc(var(--i, 0) * 38ms); }
+.stagger-appear > * { animation: appear 560ms var(--spring) both; animation-delay: calc(var(--i, 0) * 45ms); }
+
+:root.reduce-motion *, :root.reduce-motion *::before, :root.reduce-motion *::after {
+  animation-duration: 1ms !important; animation-delay: 0ms !important; transition-duration: 1ms !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root:not(.force-motion) *, :root:not(.force-motion) *::before, :root:not(.force-motion) *::after { animation-duration: 1ms !important; animation-delay: 0ms !important; transition-duration: 1ms !important; }
+}

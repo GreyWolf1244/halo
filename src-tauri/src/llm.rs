@@ -15,7 +15,7 @@ use llama_cpp_2::token::LlamaToken;
 use halo_core::text::{self, Style};
 use serde::Deserialize;
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
@@ -295,6 +295,5 @@ mod tests {
         assert_eq!(guard(o, "So can you tell me the time?", Style::Casual, &[]), "So can you tell me the time?");
         assert_eq!(guard(o, "It is 3:00 PM right now in Grand Forks, Minnesota.", Style::Casual, &[]), o);
         assert_eq!(guard("drives twenty four inches", "drives 24 inches.", Style::Formal, &[]), "drives 24 inches.");
-        let _ = Path::new("");
     }
 }

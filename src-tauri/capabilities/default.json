@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Halo main window and pill overlay",
   "windows": ["main", "overlay"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
 }

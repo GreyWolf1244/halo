@@ -1,1 +1,27 @@
-<!doctype html><title>Halo</title>
+<!doctype html>
+<html lang="en" data-theme="dark" data-accent="aurora">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Halo</title>
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <div class="appwin">
+    <div class="tbar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region><span class="logo"></span><span>Halo</span><span class="status" id="tstatus"></span></div>
+      <div class="ctl">
+        <button data-win="min" title="Minimize"><svg viewBox="0 0 12 12"><path d="M1 6h10" stroke="currentColor" stroke-width="1.1"/></svg></button>
+        <button data-win="max" title="Maximize"><svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.1"/></svg></button>
+        <button data-win="close" class="close" title="Close to tray"><svg viewBox="0 0 12 12"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" stroke="currentColor" stroke-width="1.1"/></svg></button>
+      </div>
+    </div>
+    <div class="body">
+      <nav class="side" id="side"></nav>
+      <main class="main" id="main"></main>
+    </div>
+  </div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

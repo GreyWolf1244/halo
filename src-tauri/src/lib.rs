@@ -282,6 +282,8 @@ pub fn run() {
             commands::mic_test_stop,
             commands::overlay_hitbox,
             commands::overlay_drag,
+            commands::overlay_info,
+            commands::overlay_frame,
             commands::overlay_save_pos,
             commands::dictate_toggle,
         ])

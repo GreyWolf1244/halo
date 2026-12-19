@@ -44,7 +44,11 @@ pub fn prepare(app_id: &str) {
     let mode: &'static str = if crate::session() == crate::SessionKind::X11 {
         "x11"
     } else {
-        let setting = pill_mode_setting(app_id);
+        // "compat" (Compatibility pill) or the older "xwayland" value.
+        let setting = match pill_mode_setting(app_id).as_str() {
+            "compat" | "xwayland" => "xwayland".to_string(),
+            other => other.to_string(),
+        };
         let has_x = std::env::var_os("DISPLAY").is_some();
         let forced_gdk = std::env::var("GDK_BACKEND").ok();
         if forced_gdk.as_deref() == Some("x11") {

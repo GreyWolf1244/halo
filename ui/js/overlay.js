@@ -1,9 +1,14 @@
-// The Halo pill overlay. A full-work-area transparent window; this script
-// draws the pill, docks it to an edge, and animates every change with springs.
+// The Halo pill overlay. This script draws the pill, docks it to an edge, and
+// animates every change with springs. Two window modes (see overlay.rs):
+//  - canvas: the window covers the work area and the pill moves inside it;
+//  - tight (Linux X11): the window is cut to the pill and moved/resized/shaped
+//    with it every frame, so there's no big transparent area to leave trails.
+// All geometry here is in work-area coordinates either way.
 //
-// Drag between edges: lift -> squeeze -> 64px orb follows the cursor (ghost
-// trail, nearest edge glows) -> release -> glide to the edge -> stretch with
-// overshoot (separate width/height springs) -> settle, contents cascade in.
+// Drag between edges: lift -> squeeze -> 64px orb follows the cursor (its
+// side facing the nearest edge gets a 2px accent line) -> release -> glide to
+// the edge -> stretch with overshoot (separate width/height springs) -> settle,
+// contents cascade in.
 import { call, on, isTauri } from './api.js';
 import { spring, installSpringEasings, setReducedMotion, motion } from './motion.js';
 import { nearestEdge, pillRect, edgePos, fmtMs } from './logic.js';
@@ -12,7 +17,6 @@ const pill = document.getElementById('pill');
 const inner = document.getElementById('inner');
 const bubble = document.getElementById('bubble');
 const glow = document.getElementById('edgeglow');
-const ghosts = [...document.querySelectorAll('.ghost')];
 const MIC = (c) => `<svg viewBox="0 0 24 24" fill="none" stroke="${c}" stroke-width="2.4" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3" fill="${c}"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>`;
 const CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="#0b0d1a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 const SEARCH = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>';
@@ -26,6 +30,27 @@ const S = {
 const NBARS_H = 26, NBARS_V = 22;
 const vertical = () => S.edge === 'left' || S.edge === 'right';
 
+// ---------------------------------------------------------------- window mode
+const V = { mode: 'canvas', alpha: true, ax: 0, ay: 0, aw: 0, ah: 0 };
+const tight = () => V.mode === 'tight';
+const AW = () => (tight() ? V.aw : innerWidth);
+const AH = () => (tight() ? V.ah : innerHeight);
+// Room around the pill inside a tight window for its few-px edge glow.
+const PAD = () => (tight() && V.alpha ? 4 : 0);
+// Pointer in work-area coordinates (a tight window moves under the cursor).
+const pt = (e) => (tight() ? { x: e.screenX - V.ax, y: e.screenY - V.ay } : { x: e.clientX, y: e.clientY });
+function setMode(info) {
+  if (!info || !info.mode) return;
+  V.mode = info.mode; V.alpha = info.alpha !== false;
+  const a = info.area || [0, 0, innerWidth, innerHeight];
+  if (V.mode === 'tight') Object.assign(V, { ax: a[0], ay: a[1], aw: a[2], ah: a[3] });
+  document.documentElement.classList.toggle('tight', tight());
+  document.documentElement.classList.toggle('opaque', tight() && !V.alpha);
+  lastFrame = ''; lastHit = '';
+  if (!S.drag) dock({ immediate: true });
+  schedule();
+}
+
 // ---------------------------------------------------------------- geometry springs
 let frame = 0;
 const schedule = () => { if (!frame) frame = requestAnimationFrame(apply); };
@@ -34,26 +59,43 @@ const Y = spring(0, { stiffness: 320, damping: 30, onUpdate: schedule });
 const Wd = spring(92, { stiffness: 340, damping: 30, onUpdate: schedule });
 const Ht = spring(30, { stiffness: 340, damping: 30, onUpdate: schedule });
 const Sc = spring(1, { stiffness: 420, damping: 26, onUpdate: schedule });
-const ghostSprings = ghosts.map((g, i) => ({ x: spring(0, { stiffness: 150 - i * 35, damping: 18, onUpdate: schedule }), y: spring(0, { stiffness: 150 - i * 35, damping: 18, onUpdate: schedule }) }));
 
-let lastHit = '';
+let lastHit = '', lastFrame = '', hitRect = [0, 0, 0, 0];
 function apply() {
   frame = 0;
-  const x = X.value, y = Y.value, w = Math.max(8, Wd.value), h = Math.max(8, Ht.value);
+  // The lift/pop scale is folded into the geometry (no CSS scale), so a tight
+  // window can follow it exactly.
+  const s = Sc.value, bw = Math.max(8, Wd.value), bh = Math.max(8, Ht.value);
+  const w = bw * s, h = bh * s, x = X.value - (w - bw) / 2, y = Y.value - (h - bh) / 2;
+  const r = Math.min(w, h) / 2;
   pill.style.width = `${w}px`;
   pill.style.height = `${h}px`;
-  pill.style.borderRadius = `${Math.min(w, h) / 2}px`;
-  pill.style.transform = `translate(${x}px, ${y}px) scale(${Sc.value})`;
-  ghosts.forEach((g, i) => { g.style.transform = `translate(${ghostSprings[i].x.value}px, ${ghostSprings[i].y.value}px) scale(${1 - i * 0.18})`; });
-  placeBubble(x, y, w, h);
-  const hit = [x - 6, y - 6, w + 12, h + 12].map((v) => Math.round(v)).join(',') + (interactive() ? 1 : 0);
+  pill.style.borderRadius = `${r}px`;
+  const b = bubbleRect(x, y, w, h);
+  let ox = 0, oy = 0;
+  if (tight()) {
+    const p = PAD();
+    let x0 = x - p, y0 = y - p, x1 = x + w + p, y1 = y + h + p;
+    if (b) { x0 = Math.min(x0, b.x - p); y0 = Math.min(y0, b.y - p); x1 = Math.max(x1, b.x + b.w + p); y1 = Math.max(y1, b.y + b.h + p); }
+    ox = Math.floor(x0); oy = Math.floor(y0);
+    const fw = Math.ceil(x1) - ox, fh = Math.ceil(y1) - oy;
+    const shapes = pill.classList.contains('hidden') ? [] : [[x - p - ox, y - p - oy, w + 2 * p, h + 2 * p, r + p]];
+    if (b) shapes.push([b.x - p - ox, b.y - p - oy, b.w + 2 * p, b.h + 2 * p, 12 + p]);
+    const f = { x: ox, y: oy, w: fw, h: fh, shapes: shapes.map((q) => q.map((v) => Math.round(v))) };
+    const key = JSON.stringify(f);
+    if (key !== lastFrame) { lastFrame = key; call('overlay_frame', f).catch(() => {}); }
+  }
+  pill.style.transform = `translate(${x - ox}px, ${y - oy}px)`;
+  if (b) bubble.style.transform = `translate(${b.x - ox}px, ${b.y - oy}px)`;
+  hitRect = [x - ox - 6, y - oy - 6, w + 12, h + 12];
+  const hit = hitRect.map((v) => Math.round(v)).join(',') + (interactive() ? 1 : 0);
   if (hit !== lastHit) { lastHit = hit; reportHit(); }
 }
 let hitTimer = 0;
 function reportHit() {
   clearTimeout(hitTimer);
   hitTimer = setTimeout(() => {
-    const [x, y, w, h] = [X.value - 6, Y.value - 6, Wd.value + 12, Ht.value + 12];
+    const [x, y, w, h] = hitRect;
     call('overlay_hitbox', { x, y, w, h, interactive: interactive() }).catch(() => {});
   }, 40);
 }
@@ -68,7 +110,7 @@ function sizeFor() {
 
 function dock({ immediate = false, overshoot = false } = {}) {
   const size = sizeFor();
-  const r = pillRect(S.edge, S.pos, innerWidth, innerHeight, size, 14);
+  const r = pillRect(S.edge, S.pos, AW(), AH(), size, 14);
   const o = immediate ? { immediate: true } : overshoot ? { stiffness: 190, damping: 12 } : {};
   X.set(r.x, immediate ? o : { stiffness: 320, damping: 30 });
   Y.set(r.y, immediate ? o : { stiffness: 320, damping: 30 });
@@ -109,7 +151,7 @@ function render() {
   pill.classList.toggle('v', v);
   pill.classList.toggle('idle', S.phase === 'idle');
   pill.classList.toggle('hidden', S.phase === 'idle' && !S.showIdle);
-  pill.classList.toggle('glow', S.phase === 'listening');
+  pill.classList.toggle('live', S.phase === 'listening');
   pill.classList.toggle('polish', S.phase === 'polishing');
   pill.classList.toggle('err', S.phase === 'error');
   let html = '', bub = '';
@@ -146,14 +188,16 @@ function render() {
   bubble.innerHTML = bub;
   bubble.classList.toggle('on', !!bub && v);
   paintLevels();
+  schedule();
 }
 
-function placeBubble(x, y, w, h) {
-  if (!vertical()) return;
-  const bw = bubble.offsetWidth || 200;
+// The side bubble of the tall pill, in work-area coordinates (null when off).
+function bubbleRect(x, y, w, h) {
+  if (!vertical() || !bubble.classList.contains('on') || S.drag?.mode === 'orb') return null;
+  const bw = bubble.offsetWidth || 200, bh = bubble.offsetHeight || 36;
   const top = y + h * 0.42;
   const left = S.edge === 'left' ? x + w + 12 : x - 12 - bw;
-  bubble.style.transform = `translate(${left}px, ${top}px)`;
+  return { x: left, y: top, w: bw, h: bh };
 }
 
 // ---------------------------------------------------------------- levels
@@ -223,12 +267,13 @@ on('halo://settings', (s) => applySettings(s, true));
 
 // ---------------------------------------------------------------- dragging
 const ZONE = 80;
-function edgeDist(edge, x, y) { return { left: x, right: innerWidth - x, top: y, bottom: innerHeight - y }[edge]; }
+function edgeDist(edge, x, y) { return { left: x, right: AW() - x, top: y, bottom: AH() - y }[edge]; }
 
 pill.addEventListener('pointerdown', (e) => {
   if (S.locked || e.button !== 0) return;
   pill.setPointerCapture(e.pointerId);
-  S.drag = { sx: e.clientX, sy: e.clientY, ox: e.clientX - X.value, oy: e.clientY - Y.value, moved: false, mode: 'slide' };
+  const p = pt(e);
+  S.drag = { sx: p.x, sy: p.y, ox: p.x - X.value, oy: p.y - Y.value, moved: false, mode: 'slide' };
   call('overlay_drag', { active: true }).catch(() => {});
   pill.classList.add('lifted');
   Sc.set(1.04, { stiffness: 500, damping: 24 });
@@ -236,20 +281,19 @@ pill.addEventListener('pointerdown', (e) => {
 
 pill.addEventListener('pointermove', (e) => {
   const d = S.drag; if (!d) return;
-  const dx = e.clientX - d.sx, dy = e.clientY - d.sy;
+  const p = pt(e);
+  const dx = p.x - d.sx, dy = p.y - d.sy;
   if (!d.moved && Math.hypot(dx, dy) < 5) return;
   d.moved = true;
-  const away = edgeDist(S.edge, e.clientX, e.clientY) > ZONE + (vertical() ? Wd.value : Ht.value);
+  const away = edgeDist(S.edge, p.x, p.y) > ZONE + (vertical() ? Wd.value : Ht.value);
   if (d.mode === 'slide' && away) enterOrb(e);
   if (d.mode === 'slide') {
     // Sliding along the same edge: no morph, just follow along it.
-    S.pos = edgePos(S.edge, e.clientX - d.ox + Wd.value / 2, e.clientY - d.oy + Ht.value / 2, innerWidth, innerHeight);
+    S.pos = edgePos(S.edge, p.x - d.ox + Wd.value / 2, p.y - d.oy + Ht.value / 2, AW(), AH());
     dock({ immediate: false });
   } else {
-    const tx = e.clientX - 32, ty = e.clientY - 32;
-    X.set(tx, { stiffness: 700, damping: 40 }); Y.set(ty, { stiffness: 700, damping: 40 });
-    ghostSprings.forEach((g) => { g.x.set(tx); g.y.set(ty); });
-    showEdgeGlow(nearestEdge(e.clientX, e.clientY, innerWidth, innerHeight));
+    X.set(p.x - 32, { stiffness: 700, damping: 40 }); Y.set(p.y - 32, { stiffness: 700, damping: 40 });
+    showEdgeGlow(nearestEdge(p.x, p.y, AW(), AH()));
   }
 });
 
@@ -262,14 +306,15 @@ function enterOrb(e) {
   Wd.set(vertical() ? 52 : 170, { stiffness: 420, damping: 30 });
   Ht.set(vertical() ? 170 : 52, { stiffness: 420, damping: 30 });
   setTimeout(() => { if (S.drag?.mode === 'orb') { Wd.set(64, { stiffness: 380, damping: 26 }); Ht.set(64, { stiffness: 380, damping: 26 }); } }, motion.reduced ? 0 : 120);
-  ghostSprings.forEach((g) => { g.x.jump(X.value); g.y.jump(Y.value); });
-  ghosts.forEach((g) => g.classList.add('on'));
 }
 
+// The edge the orb will dock to: a 2px accent on the orb's facing side, and
+// (full-screen canvas only) a thin 2px line along that screen edge.
 function showEdgeGlow(edge) {
-  const t = 4, inset = 40;
+  pill.dataset.to = edge;
+  if (tight()) return;
+  const t = 2, inset = 40;
   const v = edge === 'left' || edge === 'right';
-  glow.classList.toggle('vert', v);
   glow.style.left = `${edge === 'right' ? innerWidth - t : edge === 'left' ? 0 : inset}px`;
   glow.style.top = `${edge === 'bottom' ? innerHeight - t : edge === 'top' ? 0 : inset}px`;
   glow.style.width = `${v ? t : innerWidth - inset * 2}px`;
@@ -285,22 +330,22 @@ function endDrag(e) {
   call('overlay_drag', { active: false }).catch(() => {});
   if (!d.moved) { call('dictate_toggle').catch(() => {}); return; }
   if (d.mode === 'orb') {
-    const cx = e.clientX, cy = e.clientY;
-    const edge = nearestEdge(cx, cy, innerWidth, innerHeight);
-    const pos = edgePos(edge, cx, cy, innerWidth, innerHeight);
+    const p = pt(e), cx = p.x, cy = p.y;
+    const edge = nearestEdge(cx, cy, AW(), AH());
+    const pos = edgePos(edge, cx, cy, AW(), AH());
     const changed = (edge === 'left' || edge === 'right') !== vertical();
     S.edge = edge; S.pos = pos;
-    ghosts.forEach((g) => g.classList.remove('on'));
+    glow.classList.remove('on');
     // Glide the orb to the edge, then stretch into the docked shape.
     if (changed) render();
-    const target = pillRect(edge, pos, innerWidth, innerHeight, { w: 64, h: 64 }, 14);
+    const target = pillRect(edge, pos, AW(), AH(), { w: 64, h: 64 }, 14);
     X.set(target.x, { stiffness: 260, damping: 24 }); Y.set(target.y, { stiffness: 260, damping: 24 });
     setTimeout(() => {
       pill.classList.remove('orbmode');
+      delete pill.dataset.to;
       inner.classList.remove('fade');
       render();
       dock({ overshoot: true });
-      glow.classList.remove('on');
     }, motion.reduced ? 0 : 260);
   } else {
     dock();
@@ -327,10 +372,14 @@ function applySettings(s, animate) {
   if (!S.drag) dock({ immediate: !animate, overshoot: animate && moved });
 }
 
-addEventListener('resize', () => dock({ immediate: true }));
+// Canvas mode: the window is the work area. (A tight window resizes with the
+// pill all the time; its work area comes from halo://overlay instead.)
+addEventListener('resize', () => { if (!tight()) dock({ immediate: true }); });
+on('halo://overlay', setMode);
 
 async function boot() {
   installSpringEasings();
+  setMode(await call('overlay_info').catch(() => null));
   const s = await call('settings_get');
   applySettings(s, false);
   if (!isTauri) demoSetup();
@@ -372,5 +421,6 @@ window.__demo = (name) => {
 };
 window.__pillState = S;
 window.__pillDrag = { enterOrb: () => { S.drag = { sx: 0, sy: 0, ox: 0, oy: 0, moved: true, mode: 'slide' }; enterOrb(); }, glow: showEdgeGlow, X, Y };
+window.__pillMode = setMode;
 
 boot();

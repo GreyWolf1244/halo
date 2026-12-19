@@ -23,7 +23,7 @@ export async function render(el, ctx) {
     <div class="card set-sec" style="--i:8"><span class="lbl">Linux</span>
       ${row('Session', `${esc(os.session === 'wayland' ? 'Wayland' : 'X11')}${os.desktop ? ' · ' + esc(os.desktop) : ''} · pill: ${esc(os.overlay_mode || '')}`, '')}
       ${portal ? row('Typing permission', os.input_ready ? 'Halo can press Ctrl+V for you.' : `Not allowed yet${os.input_error ? ` (${esc(os.input_error)})` : ''}. Until then Halo copies your words and you press Ctrl+V.`, os.input_ready ? '' : '<button class="btn sm" id="allow">Allow typing</button>') : ''}
-      ${os.session === 'wayland' ? row('Compatibility pill', 'Show the pill through XWayland. Try this if the pill is hidden or in the wrong place. Applies next time Halo starts.', tog('linux_pill_xwayland', s.linux_pill_mode === 'xwayland')) : ''}
+      ${row('Compatibility pill', os.session === 'wayland' ? 'A solid pill shown through XWayland. Try this if the pill is hidden, in the wrong place or leaves marks. Applies next time Halo starts.' : 'A solid pill with no see-through edges. Try this if the pill flickers or leaves marks on screen.', tog('linux_pill_compat', s.linux_pill_mode === 'compat' || s.linux_pill_mode === 'xwayland'))}
       ${os.atspi_error ? row('Field detection', `Unavailable (${esc(os.atspi_error)}). Halo pastes everywhere and can't spot search boxes.`, '') : ''}
     </div>`;
   el.innerHTML = `
@@ -105,7 +105,7 @@ export async function render(el, ctx) {
     const t = e.target.closest('[data-tog]');
     if (t) {
       const on = !t.classList.contains('on'); t.classList.toggle('on', on);
-      if (t.dataset.tog === 'linux_pill_xwayland') { await ctx.setSettings({ linux_pill_mode: on ? 'xwayland' : 'auto' }); ctx.toast('Restart Halo to apply'); return; }
+      if (t.dataset.tog === 'linux_pill_compat') { await ctx.setSettings({ linux_pill_mode: on ? 'compat' : 'auto' }); if (os.session === 'wayland') ctx.toast('Restart Halo to apply'); return; }
       await ctx.setSettings({ [t.dataset.tog]: on });
       if (t.dataset.tog === 'keep_audio') render(el, ctx);
     }

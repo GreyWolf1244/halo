@@ -151,6 +151,11 @@ jobs:
       - name: Smoke test on Ubuntu 22.04 (launch headless, screenshot, check it drew)
         run: scripts/linux-smoke.sh dist/*.AppImage screens ubuntu
 
+      - name: Drag test on XFCE's window manager (xfwm4, compositor on and off) - the pill must leave no trails
+        run: |
+          sudo apt-get install -y xfwm4 xdotool x11-xserver-utils
+          scripts/linux-drag-test.sh dist/*.AppImage screens both
+
       - name: Smoke test on Wayland (headless sway, layer-shell pill)
         continue-on-error: true
         run: scripts/linux-smoke-wayland.sh dist/*.AppImage screens ubuntu

@@ -11,6 +11,7 @@
 //! Nothing here needs root, udev rules, uinput, group changes or a terminal.
 
 pub mod keymap;
+pub mod shape;
 
 #[cfg(target_os = "linux")]
 mod atspi;

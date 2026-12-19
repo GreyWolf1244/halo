@@ -214,7 +214,7 @@ const HANDLERS = {
   mic_list: () => ({ devices: ['Microphone (Blue Yeti)', 'Headset Microphone (Arctis 7)', 'Microphone Array (Realtek)'], default: 'Microphone (Blue Yeti)' }),
   mic_test_start: () => simulateMeter(true),
   mic_test_stop: () => simulateMeter(false),
-  overlay_hitbox: () => {}, overlay_drag: () => {}, overlay_save_pos: ({ edge, pos }) => { db.settings.pill_edge = edge; db.settings.pill_pos = pos; },
+  overlay_info: () => ({ mode: 'canvas', alpha: true }), overlay_frame: () => {}, overlay_hitbox: () => {}, overlay_drag: () => {}, overlay_save_pos: ({ edge, pos }) => { db.settings.pill_edge = edge; db.settings.pill_pos = pos; },
   window_minimize: () => {}, window_toggle_maximize: () => {}, window_close: () => {}, app_quit: () => {},
 };
 

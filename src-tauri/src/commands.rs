@@ -103,6 +103,9 @@ pub fn settings_set(app: AppHandle, st: State<'_, AppState>, patch: Value) -> R<
         crate::warm(&app);
     }
     st.overlay.locked.store(new.pill_locked, Ordering::SeqCst);
+    if new.linux_pill_mode != old.linux_pill_mode {
+        crate::overlay::refresh(&app);
+    }
     let v = settings_json(&st);
     let _ = app.emit("halo://settings", v.clone());
     Ok(v)
@@ -631,6 +634,17 @@ pub fn mic_test_stop(st: State<'_, AppState>) {
 pub fn overlay_hitbox(st: State<'_, AppState>, x: f64, y: f64, w: f64, h: f64, interactive: bool) {
     *st.overlay.hitbox.lock().unwrap() = (x, y, w, h);
     st.overlay.interactive.store(interactive, Ordering::SeqCst);
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn overlay_info(app: AppHandle) -> crate::overlay::Info {
+    crate::overlay::info(&app)
+}
+
+/// Tight mode (Linux X11): the page moves, sizes and shapes the pill window.
+#[tauri::command(rename_all = "snake_case")]
+pub fn overlay_frame(app: AppHandle, x: f64, y: f64, w: f64, h: f64, shapes: Vec<[f64; 5]>) {
+    crate::overlay::frame(&app, crate::overlay::Frame { x, y, w, h, shapes });
 }
 
 #[tauri::command(rename_all = "snake_case")]

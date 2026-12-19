@@ -1,15 +1,38 @@
-//! The pill overlay: one transparent, always-on-top, never-focused window
-//! covering the work area of the primary monitor. It ignores the mouse
-//! everywhere except over the pill itself: a small thread watches the cursor
-//! and turns click-through off only while the cursor is over the pill's
-//! hitbox (reported by the page) or a drag is in progress.
+//! The pill overlay window. Two ways to show it:
+//!
+//! - "canvas" (Windows, and KDE/wlroots Wayland through layer-shell): one
+//!   transparent, always-on-top, never-focused window covering the work area.
+//!   The page draws the pill inside it and only the pill takes the mouse.
+//!   Those compositors always composite, so transparency is reliable.
+//! - "tight" (Linux X11, including XWayland): the window is only as big as the
+//!   pill and moves/resizes with it every animation frame. On X11 a big
+//!   transparent window is fragile: WebKitGTK only repaints what changed, and
+//!   with some window managers (xfwm4) the old frames stay on screen until a
+//!   full repaint, so a moving pill leaves trails. A tight window has almost no
+//!   transparent area; on top of that its X shape is cut to the pill's rounded
+//!   outline (nothing outside it can ever show), and when no compositing
+//!   manager is running (no owner of _NET_WM_CM_S0, i.e. GDK says the screen
+//!   isn't composited) or the Compatibility pill setting is on, the page draws
+//!   a fully opaque pill and needs no alpha at all.
 
+use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 pub const LABEL: &str = "overlay";
+
+/// What the page needs to know to draw the pill.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Info {
+    /// "canvas" | "tight"
+    pub mode: &'static str,
+    /// Per-pixel alpha works (a compositor is running and the user didn't ask for the solid pill).
+    pub alpha: bool,
+    /// Work area in logical px (tight mode positions the window inside it).
+    pub area: [f64; 4],
+}
 
 #[derive(Default)]
 pub struct OverlayState {
@@ -18,24 +41,55 @@ pub struct OverlayState {
     pub interactive: AtomicBool,
     pub dragging: AtomicBool,
     pub locked: AtomicBool,
+    pub info: Mutex<Info>,
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     ignoring: AtomicBool,
+    /// Latest requested window frame (tight mode), applied on the main thread.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    frame: Mutex<Option<Frame>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    frame_pending: AtomicBool,
+}
+
+/// A window frame request from the page: the window's box in work-area
+/// logical px, and the rounded rects (box-local) that make up its shape.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct Frame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// [x, y, w, h, radius] each.
+    pub shapes: Vec<[f64; 5]>,
+}
+
+fn tight_mode() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(halo_linux::desktop::overlay_mode(), "x11" | "xwayland")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 pub fn ensure(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(w) = app.get_webview_window(LABEL) {
         return Ok(w);
     }
+    let tight = tight_mode();
+    let (iw, ih) = if tight { (120.0, 46.0) } else { (800.0, 600.0) };
     let w = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
         .title("Halo pill")
-        .inner_size(800.0, 600.0)
+        .inner_size(iw, ih)
         .decorations(false)
         .transparent(true)
         .shadow(false)
         .always_on_top(true)
         .visible_on_all_workspaces(true)
         .skip_taskbar(true)
-        .resizable(false)
+        .resizable(tight)
         .maximizable(false)
         .minimizable(false)
         .focused(false)
@@ -51,11 +105,65 @@ pub fn ensure(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let layered = linux::make_layer(&w);
     #[cfg(not(target_os = "linux"))]
     let layered = false;
-    if !layered {
+    if tight {
+        #[cfg(target_os = "linux")]
+        linux::setup_tight(app, &w);
+    } else if !layered {
         place(app, &w);
+    }
+    if !tight {
+        let size = w.inner_size().ok();
+        let scale = w.scale_factor().unwrap_or(1.0);
+        let (aw, ah) = size.map(|s| (s.width as f64 / scale, s.height as f64 / scale)).unwrap_or((iw, ih));
+        *app.state::<crate::AppState>().overlay.info.lock().unwrap() = Info { mode: "canvas", alpha: true, area: [0.0, 0.0, aw, ah] };
     }
     show(&w);
     Ok(w)
+}
+
+pub fn info(app: &AppHandle) -> Info {
+    app.state::<crate::AppState>().overlay.info.lock().unwrap().clone()
+}
+
+/// Re-evaluate the drawing mode (compositor came or went, Compatibility pill
+/// setting changed) and tell the page.
+pub fn refresh(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        if tight_mode() {
+            let a = app.clone();
+            let _ = app.run_on_main_thread(move || linux::update_info(&a));
+            return;
+        }
+    }
+    let _ = app.emit_to(LABEL, "halo://overlay", info(app));
+}
+
+/// Tight mode: move/resize/shape the window. Requests are coalesced; only the
+/// latest is applied, on the GTK main thread.
+pub fn frame(app: &AppHandle, f: Frame) {
+    #[cfg(target_os = "linux")]
+    {
+        if !tight_mode() {
+            return;
+        }
+        let st = app.state::<crate::AppState>();
+        *st.overlay.frame.lock().unwrap() = Some(f);
+        if st.overlay.frame_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let st = a.state::<crate::AppState>();
+            st.overlay.frame_pending.store(false, Ordering::SeqCst);
+            let f = st.overlay.frame.lock().unwrap().take();
+            if let (Some(f), Some(w)) = (f, a.get_webview_window(LABEL)) {
+                linux::apply_frame(&a, &w, &f);
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (app, f);
 }
 
 /// Cover the primary monitor's work area (not the taskbar).
@@ -97,7 +205,7 @@ pub fn start_hit_test(app: AppHandle) {
 
 /// Linux: the global cursor position isn't available on Wayland, so instead
 /// of watching the mouse, the window's input region is set to the pill's
-/// hitbox (the rest of the screen stays click-through), or the whole window
+/// hitbox (the rest of the window stays click-through), or the whole window
 /// while dragging.
 #[cfg(target_os = "linux")]
 pub fn start_hit_test(app: AppHandle) {
@@ -136,8 +244,10 @@ pub fn start_hit_test(app: AppHandle) {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::{Frame, Info};
     use gtk::prelude::*;
-    use tauri::WebviewWindow;
+    use std::sync::Mutex;
+    use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Region {
@@ -155,6 +265,95 @@ mod linux {
             Region::Rect(x, y, w, h) => gdk.input_shape_combine_region(&gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(x, y, w.max(1), h.max(1))), 0, 0),
         }
         true
+    }
+
+    /// Geometry last applied to the GTK window (x, y, w, h) and its shape.
+    static APPLIED: Mutex<Option<((i32, i32, i32, i32), Vec<[i32; 5]>)>> = Mutex::new(None);
+
+    fn compat_on(app: &AppHandle) -> bool {
+        let st = app.state::<crate::AppState>();
+        let m = st.settings.lock().unwrap().linux_pill_mode.clone();
+        m == "compat" || m == "xwayland"
+    }
+
+    fn work_area(win: &gtk::ApplicationWindow) -> [f64; 4] {
+        let display = win.display();
+        let mon = display.primary_monitor().or_else(|| display.monitor(0));
+        match mon {
+            Some(m) => {
+                let r = m.workarea();
+                [r.x() as f64, r.y() as f64, r.width() as f64, r.height() as f64]
+            }
+            None => [0.0, 0.0, 1280.0, 800.0],
+        }
+    }
+
+    pub fn update_info(app: &AppHandle) {
+        let Some(w) = app.get_webview_window(super::LABEL) else { return };
+        let Ok(win) = w.gtk_window() else { return };
+        let composited = WidgetExt::screen(&win).map(|s| s.is_composited()).unwrap_or(false);
+        let info = Info { mode: "tight", alpha: composited && !compat_on(app), area: work_area(&win) };
+        eprintln!("[halo] pill: tight window, compositor {}, alpha {}", if composited { "on" } else { "off" }, info.alpha);
+        *app.state::<crate::AppState>().overlay.info.lock().unwrap() = info.clone();
+        let _ = app.emit_to(super::LABEL, "halo://overlay", info);
+    }
+
+    /// Tight mode setup (main thread): no GPU compositing in this webview (it
+    /// is what leaves stale frames behind in a transparent X11 window), follow
+    /// the compositor coming and going, start with an empty shape until the
+    /// page sends the first frame.
+    pub fn setup_tight(app: &AppHandle, w: &WebviewWindow) {
+        let _ = w.with_webview(|wv| {
+            use webkit2gtk::{SettingsExt, WebViewExt};
+            let v = wv.inner();
+            if let Some(s) = WebViewExt::settings(&v) {
+                s.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
+            }
+            v.reload();
+        });
+        if let Ok(win) = w.gtk_window() {
+            win.set_accept_focus(false);
+            if let Some(screen) = WidgetExt::screen(&win) {
+                let a = app.clone();
+                screen.connect_composited_changed(move |_| update_info(&a));
+            }
+            // Never let old pixels show outside what the page draws.
+            win.connect_draw(|_, cr| {
+                cr.set_operator(gtk::cairo::Operator::Clear);
+                let _ = cr.paint();
+                cr.set_operator(gtk::cairo::Operator::Over);
+                gtk::glib::Propagation::Proceed
+            });
+        }
+        update_info(app);
+    }
+
+    pub fn apply_frame(app: &AppHandle, w: &WebviewWindow, f: &Frame) {
+        let Ok(win) = w.gtk_window() else { return };
+        let area = app.state::<crate::AppState>().overlay.info.lock().unwrap().area;
+        let geo = ((area[0] + f.x).round() as i32, (area[1] + f.y).round() as i32, f.w.round().max(1.0) as i32, f.h.round().max(1.0) as i32);
+        let shapes: Vec<[i32; 5]> = f.shapes.iter().map(|s| [s[0].round() as i32, s[1].round() as i32, s[2].round() as i32, s[3].round() as i32, s[4].round() as i32]).collect();
+        let mut applied = APPLIED.lock().unwrap();
+        let (old_geo, old_shapes) = applied.clone().unwrap_or(((i32::MIN, 0, 0, 0), vec![]));
+        if (geo.2, geo.3) != (old_geo.2, old_geo.3) {
+            win.set_size_request(geo.2, geo.3);
+            win.resize(geo.2, geo.3);
+        }
+        if (geo.0, geo.1) != (old_geo.0, old_geo.1) {
+            win.move_(geo.0, geo.1);
+        }
+        if shapes != old_shapes || old_geo.0 == i32::MIN {
+            let mut rects = vec![];
+            for s in &shapes {
+                for (x, y, w, h) in halo_linux::shape::rounded_rows(s[0], s[1], s[2], s[3], s[4] as f64) {
+                    rects.push(gtk::cairo::RectangleInt::new(x, y, w, h));
+                }
+            }
+            let region = if rects.is_empty() { gtk::cairo::Region::create() } else { gtk::cairo::Region::create_rectangles(&rects) };
+            // Set on the widget so GTK keeps it across re-realizes.
+            win.shape_combine_region(Some(&region));
+        }
+        *applied = Some((geo, shapes));
     }
 
     /// On KDE / wlroots Wayland: make the pill window a layer-shell overlay so

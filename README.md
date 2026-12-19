@@ -39,9 +39,9 @@ Download `Halo_<version>_amd64.AppImage` from [Releases](../../releases). No ter
 | Dictation key | Right Alt (any key, captured in Settings); Esc cancels | your desktop's GlobalShortcuts portal; hold to talk, or tap to start/stop if your desktop doesn't report releases |
 | Inserting text | typed with XTest (any character), Ctrl+V for long text and Docs | clipboard + Ctrl+V through the RemoteDesktop portal, then your clipboard is restored; without permission: "Copied, press Ctrl+V" |
 | Focused field | AT-SPI + active window | AT-SPI |
-| Pill | always-on-top window | KDE / wlroots: layer-shell overlay; GNOME: always-on-top window through XWayland |
+| Pill | always-on-top window | X11 (XFCE, Cinnamon, MATE...): a small window cut to the pill's shape that moves with it (solid when no compositor runs); KDE / wlroots: layer-shell overlay; GNOME: the X11 pill through XWayland |
 
-Data lives in `~/.local/share/app.halo.dictation`. "Start when you log in" writes `~/.config/autostart/Halo.desktop`; the tray uses StatusNotifierItem (GNOME needs the AppIndicator extension, which Manjaro GNOME ships). If the pill misbehaves on Wayland, Settings > Linux > **Compatibility pill** shows it through XWayland instead.
+Data lives in `~/.local/share/app.halo.dictation`. "Start when you log in" writes `~/.config/autostart/Halo.desktop`; the tray uses StatusNotifierItem (GNOME needs the AppIndicator extension, which Manjaro GNOME ships). If the pill flickers or leaves marks, Settings > Linux > **Compatibility pill** draws it fully solid (on Wayland it also shows it through XWayland).
 
 ## Develop
 
@@ -75,4 +75,4 @@ ui                 main window (index.html) and the pill (overlay.html)
 
 Linux builds need `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libgtk-layer-shell-dev cmake clang` (Ubuntu names); `npx tauri build --bundles appimage`, then `scripts/linux-repack.sh <version> dist`.
 
-CI (`.github/workflows/build.yml`) runs the tests (including the X11 layer against a real X server), builds the Windows installers and the Linux AppImage (on Ubuntu 22.04 for glibc compatibility), launches the AppImage headless on Ubuntu and on Arch Linux and screenshots it, and attaches everything to a release named after `package.json`'s version.
+CI (`.github/workflows/build.yml`) runs the tests (including the X11 layer against a real X server), builds the Windows installers and the Linux AppImage (on Ubuntu 22.04 for glibc compatibility), launches the AppImage headless on Ubuntu and on Arch Linux and screenshots it, drags the pill around under XFCE's window manager (compositor on and off) and checks no trails are left, and attaches everything to a release named after `package.json`'s version.

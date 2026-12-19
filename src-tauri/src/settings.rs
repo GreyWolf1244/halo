@@ -58,8 +58,9 @@ pub struct Settings {
     pub onboarded: bool,
     pub user_name: String,
     pub paused: bool,
-    /// Linux Wayland only, applied at next start: "auto" | "xwayland" (pill
-    /// through XWayland, for desktops where the overlay misbehaves).
+    /// Linux "Compatibility pill": "auto" | "compat" ("xwayland" from v0.1.1
+    /// means the same). X11: a solid pill that needs no transparency (applies
+    /// at once). Wayland: also shows the pill through XWayland (next start).
     pub linux_pill_mode: String,
 }
 

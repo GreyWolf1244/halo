@@ -13,15 +13,28 @@ export async function render(el, ctx) {
   const s = ctx.settings;
   const [mics, info] = await Promise.all([ctx.call('mic_list'), ctx.call('app_info')]);
   const styles = Object.entries(s.app_styles || {});
+  const linux = info.platform === 'linux';
+  const os = info.os || {};
+  const portal = os.hotkey_backend === 'portal';
+  const hkDesc = info.hook_error ? `<span style="color:var(--bad)">${esc(info.hook_error)}</span>`
+    : portal ? `Your desktop keeps this shortcut. ${os.can_configure ? 'Press <b>Change</b> to pick another in its dialog.' : 'Change it in System Settings › Shortcuts (look for Halo).'}${os.releases_work === false ? ' Your desktop doesn\'t report letting go, so tap once to start and again to stop.' : ''}`
+    : 'Press <b>Change</b>, then press the key (or combo) you want. Right Alt, Right Ctrl, F-keys and Caps Lock work well.';
+  const linuxRows = !linux ? '' : `
+    <div class="card set-sec" style="--i:8"><span class="lbl">Linux</span>
+      ${row('Session', `${esc(os.session === 'wayland' ? 'Wayland' : 'X11')}${os.desktop ? ' · ' + esc(os.desktop) : ''} · pill: ${esc(os.overlay_mode || '')}`, '')}
+      ${portal ? row('Typing permission', os.input_ready ? 'Halo can press Ctrl+V for you.' : `Not allowed yet${os.input_error ? ` (${esc(os.input_error)})` : ''}. Until then Halo copies your words and you press Ctrl+V.`, os.input_ready ? '' : '<button class="btn sm" id="allow">Allow typing</button>') : ''}
+      ${os.session === 'wayland' ? row('Compatibility pill', 'Show the pill through XWayland. Try this if the pill is hidden or in the wrong place. Applies next time Halo starts.', tog('linux_pill_xwayland', s.linux_pill_mode === 'xwayland')) : ''}
+      ${os.atspi_error ? row('Field detection', `Unavailable (${esc(os.atspi_error)}). Halo pastes everywhere and can't spot search boxes.`, '') : ''}
+    </div>`;
   el.innerHTML = `
-    <div class="head center"><div><div class="h2">Settings</div><div class="sub">Halo ${esc(info.version)} · everything runs on this PC</div></div></div>
+    <div class="head center"><div><div class="h2">Settings</div><div class="sub">Halo ${esc(info.version)} · everything runs on this computer</div></div></div>
     <div class="stagger">
     <div class="card set-sec" style="--i:0"><span class="lbl">Hotkey</span>
-      ${row('Hold-to-talk key', info.hook_error ? `<span style="color:var(--bad)">${esc(info.hook_error)}</span>` : 'Press <b>Change</b>, then press the key (or combo) you want. Right Alt, Right Ctrl, F-keys and Caps Lock work well.', `<span class="key sm" id="hk">${esc(s.hotkey_label)}</span><button class="btn ghost sm" id="hkc">Change</button>`)}
-      ${row('How it works', s.mode === 'hold' ? 'Hold to talk, let go to insert. A quick tap goes hands-free until you press again. Esc cancels.' : 'Tap once to start, tap again to stop. Esc cancels.', seg('mode', [['hold', 'Hold'], ['toggle', 'Tap to toggle']], s.mode))}
+      ${row(portal ? 'Dictation shortcut' : 'Hold-to-talk key', hkDesc, `<span class="key sm" id="hk">${esc(s.hotkey_label)}</span>${portal && !os.can_configure ? '' : '<button class="btn ghost sm" id="hkc">Change</button>'}`)}
+      ${row('How it works', (s.mode === 'hold' ? 'Hold to talk, let go to insert. A quick tap goes hands-free until you press again.' : 'Tap once to start, tap again to stop.') + (portal ? ' Click the pill to stop or cancel.' : ' Esc cancels.'), seg('mode', [['hold', 'Hold'], ['toggle', 'Tap to toggle']], s.mode))}
     </div>
     <div class="card set-sec" style="--i:1"><span class="lbl">Microphone</span>
-      ${row('Input device', '', `<select class="input" id="mic" style="width:300px"><option value="">Windows default${mics.default ? ` (${esc(mics.default)})` : ''}</option>${mics.devices.map((d) => `<option ${s.mic === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>`)}
+      ${row('Input device', '', `<select class="input" id="mic" style="width:300px"><option value="">${linux ? 'System' : 'Windows'} default${mics.default ? ` (${esc(mics.default)})` : ''}</option>${mics.devices.map((d) => `<option ${s.mic === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>`)}
       ${row('Level', 'Talk and watch the bar. Aim for the middle.', `<div class="meter" style="width:220px"><i id="lvl"></i></div><button class="btn ghost sm" id="test">${testing ? 'Stop' : 'Test'}</button>`)}
     </div>
     <div class="card set-sec" style="--i:2"><span class="lbl">Writing style</span>
@@ -52,21 +65,23 @@ export async function render(el, ctx) {
     </div>
     <div class="card set-sec" style="--i:7"><span class="lbl">System</span>
       ${row('Your name', 'Used for the greeting.', `<input class="input" id="uname" value="${esc(s.user_name)}" style="width:220px">`)}
-      ${row('Start with Windows', 'Halo starts quietly in the tray.', tog('autostart', s.autostart))}
+      ${row(linux ? 'Start when you log in' : 'Start with Windows', 'Halo starts quietly in the tray.', tog('autostart', s.autostart))}
       ${row('Data folder', `<span class="selectable">${esc(info.data_dir)}</span>`, '')}
       ${row('Set up again', 'Run the welcome steps again.', '<button class="btn ghost sm" id="onb">Run setup</button>')}
       ${row('Quit Halo', 'Closing the window keeps Halo in the tray.', '<button class="btn ghost sm" id="quit">Quit</button>')}
-    </div></div>`;
+    </div>${linuxRows}</div>`;
   wireSegs(el, async (name, v) => {
     await ctx.setSettings({ [name]: v });
     if (name === 'mode' || name === 'theme') setTimeout(() => render(el, ctx), 300);
   });
   requestAnimationFrame(() => layoutSegs(el));
 
-  $('#hkc', el).addEventListener('click', async () => {
+  $('#hkc', el)?.addEventListener('click', async () => {
+    if (portal) { try { await ctx.call('hotkey_configure'); } catch (e) { ctx.toast(String(e)); } return; }
     $('#hk', el).textContent = 'Press a key…'; $('#hk', el).classList.add('capturing');
     await ctx.call('hotkey_capture', { on: true });
   });
+  $('#allow', el)?.addEventListener('click', async () => { try { await ctx.call('input_permission_request'); ctx.toast('Halo can type for you now'); } catch (e) { ctx.toast(String(e)); } render(el, ctx); });
   $('#mic', el).addEventListener('change', async (e) => { await ctx.setSettings({ mic: e.target.value || null }); if (testing) { await ctx.call('mic_test_stop'); await ctx.call('mic_test_start', { device: e.target.value || null }); } });
   $('#test', el).addEventListener('click', async (e) => {
     testing = !testing; e.target.textContent = testing ? 'Stop' : 'Test';
@@ -90,6 +105,7 @@ export async function render(el, ctx) {
     const t = e.target.closest('[data-tog]');
     if (t) {
       const on = !t.classList.contains('on'); t.classList.toggle('on', on);
+      if (t.dataset.tog === 'linux_pill_xwayland') { await ctx.setSettings({ linux_pill_mode: on ? 'xwayland' : 'auto' }); ctx.toast('Restart Halo to apply'); return; }
       await ctx.setSettings({ [t.dataset.tog]: on });
       if (t.dataset.tog === 'keep_audio') render(el, ctx);
     }

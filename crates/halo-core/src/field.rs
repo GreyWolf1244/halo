@@ -85,6 +85,15 @@ const BROWSERS: &[(&str, &str)] = &[
     ("chromium", "Chromium"),
     ("librewolf", "LibreWolf"),
     ("zen", "Zen"),
+    // Linux process names
+    ("google-chrome", "Chrome"),
+    ("chromium-browser", "Chromium"),
+    ("brave-browser", "Brave"),
+    ("vivaldi-bin", "Vivaldi"),
+    ("firefox-bin", "Firefox"),
+    ("firefox-esr", "Firefox"),
+    ("zen-bin", "Zen"),
+    ("microsoft-edge", "Edge"),
 ];
 
 const APPS: &[(&str, &str)] = &[
@@ -117,6 +126,30 @@ const APPS: &[(&str, &str)] = &[
     ("searchhost", "Windows Search"),
     ("searchapp", "Windows Search"),
     ("startmenuexperiencehost", "Start"),
+    // Linux
+    ("code-oss", "VS Code"),
+    ("codium", "VSCodium"),
+    ("kate", "Kate"),
+    ("kwrite", "KWrite"),
+    ("gedit", "Text Editor"),
+    ("gnome-text-editor", "Text Editor"),
+    ("soffice.bin", "LibreOffice"),
+    ("libreoffice", "LibreOffice"),
+    ("dolphin", "Dolphin"),
+    ("nautilus", "Files"),
+    ("konsole", "Konsole"),
+    ("gnome-terminal-server", "Terminal"),
+    ("kgx", "Console"),
+    ("ptyxis", "Terminal"),
+    ("kitty", "kitty"),
+    ("alacritty", "Alacritty"),
+    ("yakuake", "Yakuake"),
+    ("xfce4-terminal", "Terminal"),
+    ("thunderbird", "Thunderbird"),
+    ("telegram-desktop", "Telegram"),
+    ("signal-desktop", "Signal"),
+    ("krunner", "KRunner"),
+    ("plasmashell", "Plasma"),
 ];
 
 /// Web apps recognised from the browser window title ("... - Google Docs - Google Chrome").
@@ -228,6 +261,8 @@ pub fn classify(f: &FocusInfo, long_text: bool) -> Target {
         return mk(FieldKind::NoTarget, InsertMethod::Clipboard);
     }
     let terminal = matches!(stem.as_str(), "windowsterminal" | "cmd" | "powershell" | "pwsh" | "conhost" | "wezterm-gui" | "alacritty" | "mintty")
+        || LINUX_TERMINALS.contains(&stem.as_str())
+        || f.control_type == "Terminal"
         || wc == "consolewindowclass"
         || wc == "cascadia_hosting_window_class";
     if terminal {
@@ -239,7 +274,8 @@ pub fn classify(f: &FocusInfo, long_text: bool) -> Target {
             ct,
             "Button" | "CheckBox" | "RadioButton" | "Hyperlink" | "ListItem" | "TreeItem" | "MenuItem" | "TabItem" | "Image" | "Slider" | "ScrollBar" | "MenuBar" | "TitleBar" | "SplitButton" | "HeaderItem"
         );
-        if clearly_not_text || (f.read_only && ct == "Edit") {
+        let atspi_readonly = f.framework_id == "atspi" && f.read_only && matches!(ct, "Edit" | "Document") && web.is_none();
+        if clearly_not_text || (f.read_only && ct == "Edit") || atspi_readonly {
             return mk(FieldKind::NoTarget, InsertMethod::Clipboard);
         }
     }
@@ -262,10 +298,97 @@ pub fn classify(f: &FocusInfo, long_text: bool) -> Target {
             return mk(FieldKind::RichEditor, InsertMethod::Paste);
         }
     }
-    if matches!(stem.as_str(), "winword" | "onenote" | "notion" | "obsidian" | "code" | "cursor" | "discord" | "slack" | "ms-teams" | "teams") {
+    if matches!(stem.as_str(), "winword" | "onenote" | "notion" | "obsidian" | "code" | "code-oss" | "codium" | "cursor" | "discord" | "slack" | "ms-teams" | "teams" | "soffice.bin" | "libreoffice") {
         return mk(FieldKind::RichEditor, InsertMethod::Paste);
     }
     mk(FieldKind::Text, if long_text { InsertMethod::Paste } else { InsertMethod::Type })
+}
+
+const LINUX_TERMINALS: &[&str] = &[
+    "konsole", "gnome-terminal-server", "kgx", "ptyxis", "kitty", "alacritty", "xterm", "uxterm", "tilix", "terminator", "foot", "yakuake", "xfce4-terminal",
+    "guake", "lxterminal", "mate-terminal", "qterminal", "st", "urxvt", "rxvt", "terminology", "blackbox", "wezterm", "contour", "ghostty",
+];
+
+/// What AT-SPI (Linux accessibility) says about the focused element.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AtspiFocus {
+    /// Role name as AT-SPI spells it: "entry", "password text", "terminal", "document web"...
+    pub role: String,
+    pub name: String,
+    /// Object attributes ("xml-roles", "placeholder-text", "id", "text-input-type"...).
+    pub attrs: Vec<(String, String)>,
+    /// AT-SPI state bitset (two u32 words).
+    pub states: u64,
+    /// Process name of the app ("firefox", "chrome", "konsole").
+    pub exe: String,
+    /// Application name when the process is unknown.
+    pub app_name: String,
+    /// Title of the window (frame) the element sits in.
+    pub frame_title: String,
+}
+
+pub mod atspi_state {
+    pub const EDITABLE: u32 = 7;
+    pub const FOCUSED: u32 = 12;
+    pub const MULTI_LINE: u32 = 17;
+    pub const SINGLE_LINE: u32 = 26;
+    pub const READ_ONLY: u32 = 43;
+}
+
+impl AtspiFocus {
+    pub fn has(&self, state: u32) -> bool {
+        state < 64 && self.states & (1u64 << state) != 0
+    }
+    pub fn attr(&self, k: &str) -> &str {
+        self.attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str()).unwrap_or("")
+    }
+}
+
+/// Map AT-SPI's view onto the UI Automation-shaped [`FocusInfo`] that
+/// [`classify`] understands.
+pub fn from_atspi(a: &AtspiFocus) -> FocusInfo {
+    use atspi_state::*;
+    let role = a.role.to_lowercase();
+    let control_type = match role.as_str() {
+        "entry" | "password text" | "text" | "spin button" | "editbar" | "autocomplete" => "Edit",
+        "terminal" => "Terminal",
+        "document web" | "document text" | "document frame" | "document email" | "document spreadsheet" | "document presentation" | "paragraph" | "section" | "article" => "Document",
+        "combo box" => "ComboBox",
+        "push button" | "toggle button" | "push button menu" => "Button",
+        "check box" | "check menu item" => "CheckBox",
+        "radio button" | "radio menu item" => "RadioButton",
+        "link" => "Hyperlink",
+        "list item" => "ListItem",
+        "tree item" | "table cell" => "TreeItem",
+        "menu item" => "MenuItem",
+        "page tab" => "TabItem",
+        "image" | "icon" => "Image",
+        "slider" => "Slider",
+        "scroll bar" => "ScrollBar",
+        "menu bar" => "MenuBar",
+        "frame" | "window" | "panel" | "filler" | "scroll pane" | "viewport" | "desktop frame" => "Pane",
+        _ => "Custom",
+    };
+    let editable = a.has(EDITABLE);
+    let textish = matches!(control_type, "Edit" | "Document");
+    let exe = if a.exe.is_empty() { a.app_name.to_lowercase().replace(' ', "-") } else { a.exe.clone() };
+    let search_input = a.attr("text-input-type").eq_ignore_ascii_case("search");
+    FocusInfo {
+        exe,
+        window_title: a.frame_title.clone(),
+        window_class: String::new(),
+        control_type: control_type.to_string(),
+        name: a.name.clone(),
+        automation_id: a.attr("id").to_string(),
+        class_name: a.attr("class").to_string(),
+        localized_type: if search_input { "search box".into() } else { role.clone() },
+        aria_role: a.attr("xml-roles").split_whitespace().next().unwrap_or("").to_string(),
+        help_text: a.attr("placeholder-text").to_string(),
+        framework_id: "atspi".into(),
+        is_password: role == "password text",
+        has_element: true,
+        read_only: a.has(READ_ONLY) || (textish && !editable && control_type != "Terminal"),
+    }
 }
 
 /// Long text pastes instead of typing (typing 2,000 characters takes a while).
@@ -307,6 +430,46 @@ mod tests {
         let mut f = fi("chrome.exe", "Amazon.com - Google Chrome", "Edit");
         f.help_text = "Search Amazon".into();
         assert_eq!(classify(&f, false).kind, FieldKind::Search);
+    }
+
+    fn at(exe: &str, title: &str, role: &str, states: &[u32], attrs: &[(&str, &str)]) -> FocusInfo {
+        let a = AtspiFocus {
+            role: role.into(),
+            exe: exe.into(),
+            frame_title: title.into(),
+            states: states.iter().fold(0u64, |b, s| b | (1u64 << s)),
+            attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        from_atspi(&a)
+    }
+
+    #[test]
+    fn linux_atspi() {
+        use atspi_state::*;
+        // Firefox on Linux, Google Docs: the em dash before the browser name.
+        let t = classify(&at("firefox", "Robot notes - Google Docs — Mozilla Firefox", "document web", &[EDITABLE, FOCUSED], &[]), false);
+        assert_eq!((t.kind, t.method, t.app.as_str()), (FieldKind::RichEditor, InsertMethod::Paste, "Google Docs"));
+        // Search fields: xml-roles, text-input-type, placeholder.
+        let t = classify(&at("chrome", "YouTube - Google Chrome", "entry", &[EDITABLE, SINGLE_LINE], &[("xml-roles", "searchbox")]), false);
+        assert_eq!(t.kind, FieldKind::Search);
+        let t = classify(&at("firefox", "Amazon — Mozilla Firefox", "entry", &[EDITABLE], &[("text-input-type", "search")]), false);
+        assert_eq!(t.kind, FieldKind::Search);
+        let t = classify(&at("firefox", "Mozilla Firefox", "entry", &[EDITABLE], &[("id", "urlbar-input")]), false);
+        assert_eq!(t.kind, FieldKind::AddressBar);
+        // Terminals by role and by process.
+        assert_eq!(classify(&at("konsole", "~ : bash — Konsole", "terminal", &[FOCUSED], &[]), false).kind, FieldKind::Terminal);
+        assert_eq!(classify(&at("kitty", "kitty", "", &[], &[]), false).kind, FieldKind::Terminal);
+        // Password and buttons.
+        assert_eq!(classify(&at("firefox", "Sign in", "password text", &[EDITABLE], &[]), false).kind, FieldKind::Password);
+        assert_eq!(classify(&at("dolphin", "Home", "push button", &[FOCUSED], &[]), false).kind, FieldKind::NoTarget);
+        // A read-only page body isn't a target; a plain editor is.
+        assert_eq!(classify(&at("firefox", "News — Mozilla Firefox", "document web", &[FOCUSED], &[]), false).kind, FieldKind::NoTarget);
+        let t = classify(&at("kate", "notes.txt — Kate", "text", &[EDITABLE, MULTI_LINE], &[]), false);
+        assert_eq!((t.kind, t.app.as_str()), (FieldKind::Text, "Kate"));
+        // Unknown process falls back to the AT-SPI application name.
+        let a = AtspiFocus { role: "entry".into(), app_name: "Some App".into(), states: 1 << EDITABLE, ..Default::default() };
+        assert_eq!(from_atspi(&a).exe, "some-app");
     }
 
     #[test]

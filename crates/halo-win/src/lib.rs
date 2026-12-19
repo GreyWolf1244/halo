@@ -23,6 +23,8 @@ pub enum HotkeyEvent {
     Cancel,
     /// A new hotkey was captured in "press a key" mode.
     Captured { vk: u32, mods: u8 },
+    /// The desktop changed the shortcut itself (Linux portal); re-read its label.
+    Relabel,
 }
 
 pub const MOD_CTRL: u8 = 1;

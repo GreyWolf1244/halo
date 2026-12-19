@@ -1,6 +1,6 @@
 [package]
 name = "halo"
-version = "0.1.0"
+version = "0.1.1"
 description = "Halo: hold a key, talk, and polished text appears where you're typing. Fully on-device."
 authors = ["Halo"]
 license = "MIT"
@@ -39,6 +39,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 sha2 = "0.10"
 bzip2 = "0.4"
 tar = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+halo-linux = { path = "../crates/halo-linux" }
+gtk = "0.19"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

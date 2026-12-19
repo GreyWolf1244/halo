@@ -10,7 +10,7 @@ use crate::{models, now_ms, tray, AppState};
 use halo_core::field::{self, FieldKind, InsertMethod, Target};
 use halo_core::text::{self, CustomCommand, Replacement, Style};
 use halo_core::voice;
-use halo_win::HotkeyEvent;
+use crate::platform::{self, HotkeyEvent};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -87,10 +87,14 @@ pub fn on_hotkey(app: &AppHandle, ev: HotkeyEvent) {
             s.hotkey_mods = mods;
             let _ = s.save(&st.settings_path);
             if !s.paused {
-                halo_win::set_hotkey(vk, mods);
+                platform::set_hotkey(vk, mods);
             }
             drop(s);
             emit(app, "halo://hotkey", json!({ "vk": vk, "mods": mods, "label": label }));
+        }
+        HotkeyEvent::Relabel => {
+            let label = platform::hotkey_label_override().unwrap_or_else(|| st.settings.lock().unwrap().hotkey_label());
+            emit(app, "halo://hotkey", json!({ "vk": 0, "mods": 0, "label": label }));
         }
         HotkeyEvent::Cancel => cancel(app),
         HotkeyEvent::Down => {
@@ -149,11 +153,7 @@ pub fn start(app: &AppHandle) {
         return;
     }
     let settings = st.settings.lock().unwrap().clone();
-    let focus = halo_win::focus_info();
-    let mut target = field::classify(&focus, false);
-    if !settings.layers.smart_insert {
-        target.kind = FieldKind::Text;
-    }
+    // Mic first so the first word isn't lost while focus is looked up.
     let rec = match Recorder::start(settings.mic.clone()) {
         Ok(r) => r,
         Err(e) => {
@@ -161,11 +161,16 @@ pub fn start(app: &AppHandle) {
             return;
         }
     };
+    let focus = platform::focus_info();
+    let mut target = field::classify(&focus, false);
+    if !settings.layers.smart_insert {
+        target.kind = FieldKind::Text;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let live = rec.live.clone();
     let live_speaker = Arc::new(Mutex::new(None));
     *st.session.lock().unwrap() = Some(Session { rec, started: Instant::now(), stop: stop.clone(), target: target.clone(), latched: false, live_speaker: live_speaker.clone() });
-    halo_win::set_active(true);
+    platform::set_active(true);
     tray::set_listening(app, true);
     state(app, "listening", json!({ "target": target_json(&target), "latched": false }));
 
@@ -230,7 +235,7 @@ pub fn start(app: &AppHandle) {
 pub fn cancel(app: &AppHandle) {
     let st = app.state::<AppState>();
     let sess = st.session.lock().unwrap().take();
-    halo_win::set_active(false);
+    platform::set_active(false);
     tray::set_listening(app, false);
     if let Some(s) = sess {
         s.stop.store(true, Ordering::SeqCst);
@@ -245,7 +250,7 @@ pub fn stop_and_process(app: &AppHandle) {
     let st = app.state::<AppState>();
     let Some(sess) = st.session.lock().unwrap().take() else { return };
     sess.stop.store(true, Ordering::SeqCst);
-    halo_win::set_active(false);
+    platform::set_active(false);
     tray::set_listening(app, false);
     let duration_ms = sess.started.elapsed().as_millis() as u32;
     st.busy.store(true, Ordering::SeqCst);
@@ -411,7 +416,7 @@ fn process(app: &AppHandle, samples: Vec<f32>, duration_ms: u32, start_target: T
     // 5. Insert
     stage(app, "insert", "active", None);
     let t = Instant::now();
-    let focus = halo_win::focus_info();
+    let focus = platform::focus_info();
     let mut target = field::classify(&focus, final_text.chars().count() > field::LONG_TEXT_CHARS);
     if !settings.layers.smart_insert {
         target.kind = FieldKind::Text;
@@ -420,27 +425,27 @@ fn process(app: &AppHandle, samples: Vec<f32>, duration_ms: u32, start_target: T
     if matches!(target.kind, FieldKind::Search | FieldKind::AddressBar) {
         final_text = text::search_text(&final_text, settings.search_mode, &dict.vocab);
     }
-    halo_win::wait_modifiers_released(800);
+    platform::wait_modifiers_released(800);
     std::thread::sleep(Duration::from_millis(40));
     let mut inserted_ok = true;
     let mut fail_reason = String::new();
     let result = match target.method {
-        InsertMethod::Type => halo_win::type_text(&final_text, target.soft_newlines).or_else(|_| {
+        InsertMethod::Type => platform::type_text(&final_text, target.soft_newlines).or_else(|_| {
             target.method = InsertMethod::Paste;
-            halo_win::paste_text(&final_text, settings.restore_clipboard)
+            platform::paste_text(&final_text, settings.restore_clipboard)
         }),
-        InsertMethod::Paste => halo_win::paste_text(&final_text, settings.restore_clipboard),
+        InsertMethod::Paste => platform::paste_text(&final_text, settings.restore_clipboard),
         InsertMethod::Clipboard => {
             inserted_ok = false;
             fail_reason = if target.kind == FieldKind::Password { "Halo won't type into password fields".into() } else { "No text box selected".into() };
-            halo_win::copy_text(&final_text)
+            platform::copy_text(&final_text)
         }
     };
     if let Err(e) = result {
         inserted_ok = false;
         fail_reason = e;
         target.method = InsertMethod::Clipboard;
-        let _ = halo_win::copy_text(&final_text);
+        let _ = platform::copy_text(&final_text);
     }
     lat.insert = Some(ms(t));
     lat.total = ms(t0);
@@ -511,6 +516,9 @@ fn process(app: &AppHandle, samples: Vec<f32>, duration_ms: u32, start_target: T
             "inserted",
             json!({ "app": target.app, "kind": kind_str(target.kind), "method": method_str(target.method), "words": words, "ms": lat.total, "speaker": saved.speaker, "text": final_text }),
         );
+    } else if fail_reason.starts_with("Copied") {
+        // Linux/Wayland without typing permission: the text is on the clipboard.
+        error(app, "Copied — press Ctrl+V", "Halo isn't allowed to type here yet", false);
     } else {
         error(app, &fail_reason, "Copied to clipboard instead", false);
     }
@@ -558,18 +566,18 @@ pub fn reinsert(app: &AppHandle, text_: String) {
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(450));
-        let focus = halo_win::focus_info();
+        let focus = platform::focus_info();
         let target = field::classify(&focus, text_.chars().count() > field::LONG_TEXT_CHARS);
         let restore = app.state::<AppState>().settings.lock().unwrap().restore_clipboard;
         let r = match target.method {
-            InsertMethod::Type => halo_win::type_text(&text_, target.soft_newlines),
-            InsertMethod::Paste => halo_win::paste_text(&text_, restore),
+            InsertMethod::Type => platform::type_text(&text_, target.soft_newlines).or_else(|_| platform::paste_text(&text_, restore)),
+            InsertMethod::Paste => platform::paste_text(&text_, restore),
             InsertMethod::Clipboard => Err("No text box selected".into()),
         };
         match r {
             Ok(()) => state(&app, "inserted", json!({ "app": target.app, "kind": kind_str(target.kind), "method": method_str(target.method), "words": text::word_count(&text_), "ms": 0 })),
             Err(e) => {
-                let _ = halo_win::copy_text(&text_);
+                let _ = platform::copy_text(&text_);
                 error(&app, &e, "Copied to clipboard instead", false);
             }
         }

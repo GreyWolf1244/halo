@@ -23,7 +23,8 @@ pub fn app_info(app: AppHandle, st: State<'_, AppState>) -> Value {
         "version": app.package_info().version.to_string(),
         "platform": std::env::consts::OS,
         "hotkey": s.hotkey_label(),
-        "hook_error": *st.hook_error.lock().unwrap(),
+        "hook_error": crate::platform::hotkey_error().or_else(|| st.hook_error.lock().unwrap().clone()),
+        "os": crate::platform::info(),
         "data_dir": st.data_dir.to_string_lossy(),
         "models_dir": st.models_dir.to_string_lossy(),
         "compute": "CPU",
@@ -66,7 +67,7 @@ pub fn app_quit(app: AppHandle) {
 fn settings_json(st: &AppState) -> Value {
     let s = st.settings.lock().unwrap();
     let mut v = serde_json::to_value(&*s).unwrap_or_default();
-    v["hotkey_label"] = json!(s.hotkey_label());
+    v["hotkey_label"] = json!(crate::platform::hotkey_label_override().unwrap_or_else(|| s.hotkey_label()));
     v
 }
 
@@ -83,9 +84,9 @@ pub fn settings_set(app: AppHandle, st: State<'_, AppState>, patch: Value) -> R<
     *st.settings.lock().unwrap() = new.clone();
     if new.hotkey_vk != old.hotkey_vk || new.hotkey_mods != old.hotkey_mods || new.paused != old.paused {
         if new.paused {
-            halo_win::set_hotkey(0, 0);
+            crate::platform::set_hotkey(0, 0);
         } else {
-            halo_win::set_hotkey(new.hotkey_vk, new.hotkey_mods);
+            crate::platform::set_hotkey(new.hotkey_vk, new.hotkey_mods);
         }
         crate::tray::set_paused(&app, new.paused);
     }
@@ -109,7 +110,19 @@ pub fn settings_set(app: AppHandle, st: State<'_, AppState>, patch: Value) -> R<
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn hotkey_capture(on: bool) {
-    halo_win::set_capture(on);
+    crate::platform::set_capture(on);
+}
+
+/// Linux/Wayland: open the desktop's shortcut dialog for Halo.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hotkey_configure() -> R<()> {
+    tauri::async_runtime::spawn_blocking(crate::platform::configure_shortcut).await.map_err(|e| e.to_string())?
+}
+
+/// Linux/Wayland: ask the desktop again for permission to press keys (paste).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn input_permission_request() -> R<()> {
+    tauri::async_runtime::spawn_blocking(crate::platform::request_input_permission).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -278,7 +291,7 @@ pub fn history_audio(st: State<'_, AppState>, id: i64) -> R<String> {
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn copy_text(content: String) -> R<()> {
-    halo_win::copy_text(&content)
+    crate::platform::copy_text(&content)
 }
 
 // ------------------------------------------------------------------ speakers

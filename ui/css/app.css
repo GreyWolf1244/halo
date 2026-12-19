@@ -13,6 +13,8 @@
 :root.maximized .appwin, :root.native .appwin { border-radius: 0; border: 0; }
 :root.native .onb { border-radius: 0; }
 :root.solid .appwin { background-color: var(--win-solid); }
+/* Linux: no Mica, opaque window; the plain clean look. */
+:root.linux body { background: var(--win-solid); }
 
 /* ---------------------------------------------------------------- title bar */
 .tbar { height: 40px; display: flex; align-items: center; justify-content: space-between; padding-left: 16px; flex: none; }

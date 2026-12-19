@@ -58,6 +58,9 @@ pub struct Settings {
     pub onboarded: bool,
     pub user_name: String,
     pub paused: bool,
+    /// Linux Wayland only, applied at next start: "auto" | "xwayland" (pill
+    /// through XWayland, for desktops where the overlay misbehaves).
+    pub linux_pill_mode: String,
 }
 
 impl Default for Settings {
@@ -101,6 +104,7 @@ impl Default for Settings {
             onboarded: false,
             user_name: String::new(),
             paused: false,
+            linux_pill_mode: "auto".into(),
         }
     }
 }

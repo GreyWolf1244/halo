@@ -1,6 +1,6 @@
 # Halo
 
-Hold a key, talk, let go, and polished text appears wherever you're typing. Halo is on-device dictation for Windows: speech recognition, speaker ID, cleanup and insertion all run on your PC. No accounts, no paid APIs.
+Hold a key, talk, let go, and polished text appears wherever you're typing. Halo is on-device dictation for Windows and Linux: speech recognition, speaker ID, cleanup and insertion all run on your PC. No accounts, no paid APIs.
 
 Built with [Tauri 2](https://v2.tauri.app), [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
@@ -26,6 +26,23 @@ A quick tap of the key (instead of a hold) goes hands-free until you press again
 
 Download `Halo_<version>_x64-setup.exe` from [Releases](../../releases). It isn't code-signed yet, so on the SmartScreen prompt click **More info → Run anyway**. On first run Halo walks you through your mic, your key, a one-minute voice enrollment and the model download (about 1.6 GB with the default cleanup model; stored in `%APPDATA%\app.halo.dictation\models`).
 
+### Linux (Manjaro, Arch, Fedora, Ubuntu 22.04+; KDE or GNOME; Wayland or X11)
+
+Download `Halo_<version>_amd64.AppImage` from [Releases](../../releases). No terminal, no installs:
+
+1. In your file manager, right-click the file > **Properties** > **Permissions** > tick **Allow executing file as program** (Dolphin: "Is executable").
+2. Double-click it. Halo adds itself to your app menu.
+3. On **Wayland** your desktop shows two dialogs, once: confirm Halo's dictation shortcut (suggested **Ctrl+Alt+Space**; pick any key there), and allow Halo to control the keyboard (that is how it presses Ctrl+V for you). Tick "remember" if offered. On **X11** there are no dialogs and the key is **Right Alt**.
+
+| | X11 | Wayland |
+|---|---|---|
+| Dictation key | Right Alt (any key, captured in Settings); Esc cancels | your desktop's GlobalShortcuts portal; hold to talk, or tap to start/stop if your desktop doesn't report releases |
+| Inserting text | typed with XTest (any character), Ctrl+V for long text and Docs | clipboard + Ctrl+V through the RemoteDesktop portal, then your clipboard is restored; without permission: "Copied, press Ctrl+V" |
+| Focused field | AT-SPI + active window | AT-SPI |
+| Pill | always-on-top window | KDE / wlroots: layer-shell overlay; GNOME: always-on-top window through XWayland |
+
+Data lives in `~/.local/share/app.halo.dictation`. "Start when you log in" writes `~/.config/autostart/Halo.desktop`; the tray uses StatusNotifierItem (GNOME needs the AppIndicator extension, which Manjaro GNOME ships). If the pill misbehaves on Wayland, Settings > Linux > **Compatibility pill** shows it through XWayland instead.
+
 ## Develop
 
 Requirements: Rust (stable), Node.js 20+, CMake, Visual Studio 2022 Build Tools and LLVM (`winget install LLVM.LLVM`) for bindgen.
@@ -49,9 +66,13 @@ crates/halo-core   pure Rust: voice commands, fillers, dictionary, vocabulary bi
                    search-box text, field classification, speaker math, stats (unit-tested)
 crates/halo-win    Windows: low-level keyboard hook, UI Automation focus info, SendInput typing,
                    clipboard save/paste/restore
+crates/halo-linux  Linux: X11 key grab / GlobalShortcuts portal, XTest / RemoteDesktop portal,
+                   AT-SPI focus info, clipboard, layer-shell pill, launcher entry
 src-tauri          the app: audio capture, models + downloads, STT, speaker ID, LLM cleanup,
                    pipeline, SQLite history, tray, overlay window
 ui                 main window (index.html) and the pill (overlay.html)
 ```
 
-CI (`.github/workflows/build.yml`) runs the tests, builds the Windows installers and attaches them to a draft release named after `package.json`'s version.
+Linux builds need `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libgtk-layer-shell-dev cmake clang` (Ubuntu names); `npx tauri build --bundles appimage`, then `scripts/linux-repack.sh <version> dist`.
+
+CI (`.github/workflows/build.yml`) runs the tests (including the X11 layer against a real X server), builds the Windows installers and the Linux AppImage (on Ubuntu 22.04 for glibc compatibility), launches the AppImage headless on Ubuntu and on Arch Linux and screenshots it, and attaches everything to a release named after `package.json`'s version.

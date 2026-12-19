@@ -5,6 +5,7 @@ mod llm;
 mod models;
 mod overlay;
 mod pipeline;
+mod platform;
 mod settings;
 mod speaker;
 mod stt;
@@ -73,9 +74,9 @@ pub fn toggle_pause(app: &AppHandle) -> bool {
     s.paused = !s.paused;
     let _ = s.save(&st.settings_path);
     if s.paused {
-        halo_win::set_hotkey(0, 0);
+        platform::set_hotkey(0, 0);
     } else {
-        halo_win::set_hotkey(s.hotkey_vk, s.hotkey_mods);
+        platform::set_hotkey(s.hotkey_vk, s.hotkey_mods);
     }
     let paused = s.paused;
     let v = serde_json::to_value(&*s).unwrap_or_default();
@@ -125,6 +126,7 @@ fn prune(st: &AppState) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    platform::prepare();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app, None)))
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
@@ -165,15 +167,21 @@ pub fn run() {
             let handle = app.handle().clone();
 
             // Global hold-to-talk key.
-            let (tx, rx) = std::sync::mpsc::channel::<halo_win::HotkeyEvent>();
+            platform::init(&base);
+            let (tx, rx) = std::sync::mpsc::channel::<platform::HotkeyEvent>();
             let tx = Mutex::new(tx);
-            let res = halo_win::start_hook(Box::new(move |ev| {
+            if settings.paused {
+                platform::set_hotkey(0, 0);
+            } else {
+                platform::set_hotkey(settings.hotkey_vk, settings.hotkey_mods);
+            }
+            let res = platform::start_hook(Box::new(move |ev| {
                 let _ = tx.lock().unwrap().send(ev);
             }));
             if settings.paused {
-                halo_win::set_hotkey(0, 0);
+                platform::set_hotkey(0, 0);
             } else {
-                halo_win::set_hotkey(settings.hotkey_vk, settings.hotkey_mods);
+                platform::set_hotkey(settings.hotkey_vk, settings.hotkey_mods);
             }
             if let Err(e) = res {
                 *app.state::<AppState>().hook_error.lock().unwrap() = Some(e);
@@ -206,6 +214,16 @@ pub fn run() {
             if !minimized {
                 show_main(&handle, None);
             }
+            // For screenshots / smoke tests: open a page once the UI is up.
+            if let Ok(page) = std::env::var("HALO_START_PAGE") {
+                if !page.is_empty() {
+                    let h = handle.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(6));
+                        let _ = h.emit_to("main", "halo://navigate", page);
+                    });
+                }
+            }
             Ok(())
         })
         .on_window_event(|w, e| {
@@ -226,6 +244,8 @@ pub fn run() {
             commands::settings_set,
             commands::hotkey_capture,
             commands::pause_toggle,
+            commands::hotkey_configure,
+            commands::input_permission_request,
             commands::home_data,
             commands::stats,
             commands::history_list,

@@ -73,7 +73,7 @@ export function start(ctx, onFinish) {
     async mic(p) {
       const mics = await ctx.call('mic_list');
       p.innerHTML = `<div class="lbl">Step 2 · Microphone</div><div class="h1">Let's check your mic</div><div class="sub">Pick the microphone you'll talk into and say a few words. The bar should jump when you speak.</div>
-        <div class="box"><select class="input" id="omic"><option value="">Windows default${mics.default ? ` (${esc(mics.default)})` : ''}</option>${mics.devices.map((d) => `<option ${ctx.settings.mic === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>
+        <div class="box"><select class="input" id="omic"><option value="">${ctx.info?.platform === 'linux' ? 'System' : 'Windows'} default${mics.default ? ` (${esc(mics.default)})` : ''}</option>${mics.devices.map((d) => `<option ${ctx.settings.mic === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>
         <div class="meter mt16" style="height:14px;border-radius:7px"><i id="olvl"></i></div></div>
         <div class="onb-actions"><button class="btn ghost" id="b">Back</button><button class="btn" id="n">Sounds good</button></div>`;
       const startTest = async () => { try { await ctx.call('mic_test_stop'); await ctx.call('mic_test_start', { device: $('#omic', p).value || null }); st.testing = true; } catch (e) { ctx.toast(String(e)); } };
@@ -82,6 +82,7 @@ export function start(ctx, onFinish) {
       $('#b', p).onclick = back; $('#n', p).onclick = next;
     },
     hotkey(p) {
+      if (ctx.info?.os?.hotkey_backend === 'portal') return portalHotkey(p);
       p.innerHTML = `<div class="lbl">Step 3 · Your key</div><div class="h1">Hold this key to talk</div>
         <div class="sub">Works in any app. Hold it while you talk and let go when you're done. A quick tap goes hands-free; Esc cancels.</div>
         <div style="margin-top:30px"><span class="key" id="okey" style="height:64px;font-size:22px;padding:0 26px">${esc(ctx.settings.hotkey_label || 'Right Alt')}</span></div>
@@ -119,6 +120,22 @@ export function start(ctx, onFinish) {
       $('#ofinish', p).onclick = finish;
     },
   };
+
+  // Wayland: the desktop owns global shortcuts. It showed its own dialog when
+  // Halo started; here we show what was picked and let the user change it.
+  async function portalHotkey(p) {
+    const os = (await ctx.call('app_info')).os || {};
+    const label = ctx.settings.hotkey_label || 'Not set';
+    const typing = os.input_ready ? '' : `<div class="k mt8" style="color:var(--warn)">Halo can't press keys for you yet, so text will be copied and you press Ctrl+V. <button class="link" id="oallow">Allow typing</button></div>`;
+    p.innerHTML = `<div class="lbl">Step 3 · Your key</div><div class="h1">Your dictation shortcut</div>
+      <div class="sub">Your desktop keeps Halo's shortcut. If it asked you to confirm one, that's it below. Hold it while you talk and let go when you're done${os.releases_work === false ? ' (if letting go does nothing, tap once to start and again to stop)' : ''}.</div>
+      <div style="margin-top:30px"><span class="key" id="okey" style="height:64px;font-size:22px;padding:0 26px">${esc(label)}</span></div>
+      <div class="k mt22" id="okeyok">Try pressing it now.</div>${typing}
+      <div class="onb-actions"><button class="btn ghost" id="b">Back</button><button class="btn ghost" id="c">Change shortcut</button><button class="btn" id="n">Next</button></div>`;
+    $('#c', p).onclick = async () => { try { await ctx.call('hotkey_configure'); } catch (e) { ctx.toast(String(e)); } };
+    $('#oallow', p)?.addEventListener('click', async () => { try { await ctx.call('input_permission_request'); ctx.toast('Halo can type for you now'); show(st.i, true); } catch (e) { ctx.toast(String(e)); } });
+    $('#b', p).onclick = back; $('#n', p).onclick = next;
+  }
 
   function drawModels() {
     const host = $('#omodels', root);

@@ -18,6 +18,7 @@ pub struct OverlayState {
     pub interactive: AtomicBool,
     pub dragging: AtomicBool,
     pub locked: AtomicBool,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     ignoring: AtomicBool,
 }
 
@@ -43,7 +44,13 @@ pub fn ensure(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .visible(false)
         .build()?;
     let _ = w.set_ignore_cursor_events(true);
-    place(app, &w);
+    #[cfg(target_os = "linux")]
+    let layered = linux::make_layer(&w);
+    #[cfg(not(target_os = "linux"))]
+    let layered = false;
+    if !layered {
+        place(app, &w);
+    }
     show(&w);
     Ok(w)
 }
@@ -59,6 +66,7 @@ pub fn place(app: &AppHandle, w: &WebviewWindow) {
 }
 
 /// Watch the cursor and toggle click-through.
+#[cfg(not(target_os = "linux"))]
 pub fn start_hit_test(app: AppHandle) {
     std::thread::Builder::new()
         .name("halo-overlay-hit".into())
@@ -82,6 +90,87 @@ pub fn start_hit_test(app: AppHandle) {
             }
         })
         .ok();
+}
+
+/// Linux: the global cursor position isn't available on Wayland, so instead
+/// of watching the mouse, the window's input region is set to the pill's
+/// hitbox (the rest of the screen stays click-through), or the whole window
+/// while dragging.
+#[cfg(target_os = "linux")]
+pub fn start_hit_test(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("halo-overlay-region".into())
+        .spawn(move || {
+            let mut last: Option<linux::Region> = None;
+            loop {
+                std::thread::sleep(Duration::from_millis(30));
+                let Some(w) = app.get_webview_window(LABEL) else { continue };
+                let st = app.state::<crate::AppState>();
+                let o = &st.overlay;
+                let want = if o.dragging.load(Ordering::SeqCst) {
+                    linux::Region::All
+                } else if o.interactive.load(Ordering::SeqCst) && !o.locked.load(Ordering::SeqCst) {
+                    let (x, y, w_, h) = *o.hitbox.lock().unwrap();
+                    linux::Region::Rect(x.floor() as i32, y.floor() as i32, w_.ceil() as i32, h.ceil() as i32)
+                } else {
+                    linux::Region::Empty
+                };
+                if last != Some(want) {
+                    last = Some(want);
+                    let w2 = w.clone();
+                    let _ = w.run_on_main_thread(move || linux::set_region(&w2, want));
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use gtk::prelude::*;
+    use tauri::WebviewWindow;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Region {
+        Empty,
+        All,
+        Rect(i32, i32, i32, i32),
+    }
+
+    pub fn set_region(w: &WebviewWindow, r: Region) {
+        let Ok(win) = w.gtk_window() else { return };
+        let Some(gdk) = win.window() else { return };
+        match r {
+            Region::All => gdk.input_shape_combine_region(&gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(0, 0, 100_000, 100_000)), 0, 0),
+            Region::Empty => gdk.input_shape_combine_region(&gtk::cairo::Region::create(), 0, 0),
+            Region::Rect(x, y, w, h) => gdk.input_shape_combine_region(&gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(x, y, w.max(1), h.max(1))), 0, 0),
+        }
+    }
+
+    /// On KDE / wlroots Wayland: make the pill window a layer-shell overlay so
+    /// it stays above everything (fullscreen apps included) and covers the
+    /// usable screen area. Returns false when not in layer-shell mode.
+    pub fn make_layer(w: &WebviewWindow) -> bool {
+        if halo_linux::desktop::overlay_mode() != "layer-shell" {
+            return false;
+        }
+        let Ok(win) = w.gtk_window() else { return false };
+        use gtk::glib::translate::ToGlibPtr;
+        let was_visible = win.is_visible();
+        win.hide();
+        if win.is_realized() {
+            win.unrealize();
+        }
+        let ptr: *mut gtk::ffi::GtkWindow = win.upcast_ref::<gtk::Window>().to_glib_none().0;
+        let ok = unsafe { halo_linux::desktop::make_layer_overlay(ptr as *mut std::ffi::c_void) };
+        if !ok {
+            eprintln!("[halo] layer-shell unavailable; the pill is a normal window");
+        }
+        if was_visible {
+            win.show_all();
+        }
+        ok
+    }
 }
 
 #[cfg(target_os = "windows")]

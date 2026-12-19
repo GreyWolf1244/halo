@@ -138,6 +138,8 @@ async function boot() {
   installSpringEasings();
   document.documentElement.classList.add(isTauri ? 'native' : 'solid');
   [ctx.settings, ctx.info] = await Promise.all([call('settings_get'), call('app_info')]);
+  // Linux has no Mica: use the plain, solid look.
+  if (ctx.info?.platform === 'linux') document.documentElement.classList.add('linux', 'solid');
   applyAppearance(ctx.settings);
   wireTitlebar();
   renderSide();
@@ -154,7 +156,7 @@ async function boot() {
   on('halo://models-changed', () => { renderSideFooter(); ctx.current?.onEvent?.('models-changed'); });
   on('halo://model-progress', (p) => ctx.current?.onEvent?.('model-progress', p));
   on('halo://dictation', (d) => ctx.current?.onEvent?.('dictation', d));
-  on('halo://hotkey', (h) => { ctx.settings.hotkey_label = h.label; renderSideFooter(); ctx.current?.onEvent?.('hotkey', h); });
+  on('halo://hotkey', async (h) => { ctx.settings.hotkey_label = h.label; try { ctx.info = await call('app_info'); } catch {} renderSideFooter(); ctx.current?.onEvent?.('hotkey', h); });
   on('halo://level', (v) => ctx.current?.onEvent?.('level', v));
   on('halo://state', (s) => {
     if (s.phase === 'listening') setStatus(`<span class="pillb teal"><span class="dot"></span>Listening${s.latched ? ' · hands-free' : ''}</span>`);

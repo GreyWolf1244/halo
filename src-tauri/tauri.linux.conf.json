@@ -1,0 +1,29 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Halo",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 980,
+        "minHeight": 640,
+        "decorations": false,
+        "transparent": false,
+        "visible": false,
+        "center": true,
+        "useHttpsScheme": true
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["appimage"],
+    "longDescription": "Halo is on-device dictation: NVIDIA Parakeet speech recognition, speaker ID, a local LLM cleanup pass and a punctuation check, then smart insertion that knows search boxes from Google Docs. No accounts, no paid APIs, nothing leaves your computer.",
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  }
+}

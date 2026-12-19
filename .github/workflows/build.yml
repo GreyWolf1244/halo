@@ -26,6 +26,10 @@ jobs:
         run: cargo test --manifest-path crates/halo-core/Cargo.toml
       - name: UI logic tests
         run: node scripts/test-ui.mjs
+      - name: Linux layer tests (key maps, portal hold/tap logic; X11 grab, XTest typing, paste and clipboard on a real X server)
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          HALO_X11_TESTS=1 xvfb-run -a -s "-screen 0 1280x800x24" cargo test --manifest-path crates/halo-linux/Cargo.toml
 
   create-release:
     runs-on: ubuntu-latest
@@ -48,11 +52,13 @@ jobs:
               tag_name: tag, name: `Halo ${tag}`, draft: true, prerelease: true,
               target_commitish: context.sha,
               body: [
-                "Halo for Windows (x64): hold a key, talk, and polished text appears where you're typing. Everything runs on your PC.",
+                "Halo: hold a key, talk, and polished text appears where you're typing. Everything runs on your computer.",
                 "",
-                "- **Installer**: `Halo_*_x64-setup.exe` (recommended) or `Halo_*_x64_en-US.msi`",
-                "- Not code-signed yet: on the SmartScreen prompt click **More info > Run anyway**.",
-                "- Voice models download inside the app on first run (about 1.6 GB with the default cleanup model).",
+                "**Windows (x64)**: `Halo_*_x64-setup.exe` (recommended) or `Halo_*_x64_en-US.msi`. Not code-signed yet: on the SmartScreen prompt click **More info > Run anyway**.",
+                "",
+                "**Linux (x86_64, Manjaro/Arch, Fedora, Ubuntu 22.04+; KDE or GNOME, Wayland or X11)**: `Halo_*_amd64.AppImage`. In your file manager: right-click > Properties > Permissions > tick **Allow executing file as program**, then double-click it. On Wayland your desktop asks once to confirm Halo's shortcut and once to let Halo type for you.",
+                "",
+                "Voice models download inside the app on first run (about 1.6 GB with the default cleanup model).",
               ].join("\n"),
             });
             return data.id;
@@ -108,9 +114,100 @@ jobs:
             src-tauri/target/release/bundle/msi/*.msi
           if-no-files-found: error
 
+  build-linux:
+    needs: [test, create-release]
+    # Oldest glibc we support: an AppImage built here runs on Manjaro/Arch and newer distros.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+          key: halo-linux1
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev \
+            libasound2-dev libgtk-layer-shell-dev patchelf file cmake clang libclang-dev xvfb dbus-x11 imagemagick sway grim
+
+      - run: npm ci
+
+      - name: Build the AppImage
+        run: npx tauri build --bundles appimage --verbose
+
+      - name: Repack (gtk-layer-shell in, libwayland out, fuse3-friendly runtime)
+        run: scripts/linux-repack.sh "$(node -p 'require("./package.json").version')" dist
+
+      - name: Smoke test on Ubuntu 22.04 (launch headless, screenshot, check it drew)
+        run: scripts/linux-smoke.sh dist/*.AppImage screens ubuntu
+
+      - name: Smoke test on Wayland (headless sway, layer-shell pill)
+        continue-on-error: true
+        run: scripts/linux-smoke-wayland.sh dist/*.AppImage screens ubuntu
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: halo-linux-appimage
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: halo-linux-screens-ubuntu
+          path: screens/
+
+      - name: Attach the AppImage to the release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const release_id = Number("${{ needs.create-release.outputs.release_id }}");
+            const { owner, repo } = context.repo;
+            const file = fs.readdirSync('dist').find((f) => f.endsWith('.AppImage'));
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, { owner, repo, release_id, per_page: 100 });
+            for (const a of assets.filter((a) => a.name === file)) await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: a.id });
+            await github.rest.repos.uploadReleaseAsset({ owner, repo, release_id, name: file, data: fs.readFileSync(path.join('dist', file)), headers: { 'content-type': 'application/octet-stream' } });
+
+  smoke-arch:
+    # Closest thing to Manjaro on GitHub: run the same AppImage on Arch Linux.
+    needs: [build-linux]
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: halo-linux-appimage
+          path: dist
+      - name: A desktop-like Arch base (no webkit or gtk, the AppImage brings those)
+        run: |
+          pacman -Syu --noconfirm --needed xorg-server-xvfb imagemagick dbus mesa fontconfig ttf-dejavu procps-ng alsa-lib libxkbcommon libx11 libxcursor libxrandr libxi wayland harfbuzz freetype2 libglvnd libdrm libxext libxrender libxfixes libxcomposite libxdamage libxinerama libxtst libxshmfence zlib expat glib2 libpulse
+          chmod +x dist/*.AppImage
+      - name: Launch on Arch, screenshot
+        run: scripts/linux-smoke.sh dist/*.AppImage screens arch
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: halo-linux-screens-arch
+          path: screens/
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [create-release, build-windows]
+    needs: [create-release, build-windows, build-linux, smoke-arch]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@v7

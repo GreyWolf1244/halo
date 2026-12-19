@@ -193,9 +193,9 @@ jobs:
         with:
           name: halo-linux-appimage
           path: dist
-      - name: A desktop-like Arch base (no webkit or gtk, the AppImage brings those)
+      - name: A desktop-like Arch base (what any Manjaro desktop has; no webkit or gtk, the AppImage brings those)
         run: |
-          pacman -Syu --noconfirm --needed xorg-server-xvfb imagemagick dbus mesa fontconfig ttf-dejavu procps-ng alsa-lib libxkbcommon libx11 libxcursor libxrandr libxi wayland harfbuzz freetype2 libglvnd libdrm libxext libxrender libxfixes libxcomposite libxdamage libxinerama libxtst libxshmfence zlib expat glib2 libpulse
+          pacman -Syu --noconfirm --needed xorg-server-xvfb imagemagick dbus mesa fontconfig ttf-dejavu procps-ng alsa-lib libxkbcommon libx11 libxcursor libxrandr libxi wayland harfbuzz freetype2 libglvnd libdrm libxext libxrender libxfixes libxcomposite libxdamage libxinerama libxtst libxshmfence zlib expat glib2 libpulse shared-mime-info hicolor-icon-theme adwaita-icon-theme
           chmod +x dist/*.AppImage
       - name: Launch on Arch, screenshot
         run: scripts/linux-smoke.sh dist/*.AppImage screens arch

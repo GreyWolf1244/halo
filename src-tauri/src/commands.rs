@@ -22,7 +22,7 @@ pub fn app_info(app: AppHandle, st: State<'_, AppState>) -> Value {
     json!({
         "version": app.package_info().version.to_string(),
         "platform": std::env::consts::OS,
-        "hotkey": s.hotkey_label(),
+        "hotkey": crate::platform::hotkey_label_override().unwrap_or_else(|| s.hotkey_label()),
         "hook_error": crate::platform::hotkey_error().or_else(|| st.hook_error.lock().unwrap().clone()),
         "os": crate::platform::info(),
         "data_dir": st.data_dir.to_string_lossy(),
@@ -194,7 +194,7 @@ pub fn home_data(st: State<'_, AppState>) -> Value {
         "today": today,
         "stats": s,
         "recent": recent,
-        "hotkey": settings.hotkey_label(),
+        "hotkey": crate::platform::hotkey_label_override().unwrap_or_else(|| settings.hotkey_label()),
         "mode": settings.mode,
         "paused": settings.paused,
         "layers": models_summary(&st),

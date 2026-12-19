@@ -35,7 +35,7 @@ export async function render(el, ctx) {
       <div class="spk-col stagger" id="col">
         ${sp.map(speakerCard).join('')}
         ${data.unknown.map((u, i) => unknownCard(u, sp.length + i, sp)).join('')}
-        <div class="card dashed click row" id="add" style="gap:14px;--i:${sp.length + data.unknown.length}"><div style="width:52px;height:52px;border-radius:50%;display:grid;place-items:center;font-size:26px;background:var(--chip)">+</div><div><div style="font-size:15px;font-weight:800">Add a voice</div><div class="k n" style="margin-top:3px">For someone else who uses this PC. Takes about a minute.</div></div></div>
+        <div class="card dashed click row" id="add" style="gap:14px;--i:${sp.length + data.unknown.length}"><div style="width:52px;height:52px;border-radius:50%;display:grid;place-items:center;font-size:26px;background:var(--chip)">+</div><div><div style="font-size:15px;font-weight:800">Add a voice</div><div class="k n" style="margin-top:3px">For someone else who uses this computer. Takes about a minute.</div></div></div>
       </div>
       <div class="card enroll" id="enroll"></div>
     </div>`;

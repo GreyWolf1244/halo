@@ -54,7 +54,7 @@ export function start(ctx, onFinish) {
   const STEP_RENDER = {
     welcome(p) {
       p.innerHTML = `<div class="hero-ring"></div><div class="h1">Welcome to Halo</div>
-        <div class="sub">Hold a key, talk, let go, and polished text appears wherever you're typing. Speech recognition, cleanup and everything else run right here on your PC.</div>
+        <div class="sub">Hold a key, talk, let go, and polished text appears wherever you're typing. Speech recognition, cleanup and everything else run right here ${ctx.info?.platform === 'linux' ? 'on this computer' : 'on your PC'}.</div>
         <div class="box"><input class="input" id="oname" placeholder="What should Halo call you?" value="${esc(st.name)}"></div>
         <div class="onb-actions"><button class="btn" id="go">Get started</button></div>`;
       $('#oname', p).focus();
@@ -73,7 +73,7 @@ export function start(ctx, onFinish) {
     async mic(p) {
       const mics = await ctx.call('mic_list');
       p.innerHTML = `<div class="lbl">Step 2 · Microphone</div><div class="h1">Let's check your mic</div><div class="sub">Pick the microphone you'll talk into and say a few words. The bar should jump when you speak.</div>
-        <div class="box"><select class="input" id="omic"><option value="">${ctx.info?.platform === 'linux' ? 'System' : 'Windows'} default${mics.default ? ` (${esc(mics.default)})` : ''}</option>${mics.devices.map((d) => `<option ${ctx.settings.mic === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>
+        <div class="box"><select class="input" id="omic"><option value="">${ctx.info?.platform === 'linux' ? 'System' : 'Windows'} default${mics.default && mics.default !== 'default' ? ` (${esc(mics.default)})` : ''}</option>${mics.devices.map((d) => `<option ${ctx.settings.mic === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>
         <div class="meter mt16" style="height:14px;border-radius:7px"><i id="olvl"></i></div></div>
         <div class="onb-actions"><button class="btn ghost" id="b">Back</button><button class="btn" id="n">Sounds good</button></div>`;
       const startTest = async () => { try { await ctx.call('mic_test_stop'); await ctx.call('mic_test_start', { device: $('#omic', p).value || null }); st.testing = true; } catch (e) { ctx.toast(String(e)); } };

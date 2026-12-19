@@ -52,7 +52,7 @@ export async function render(el, ctx) {
         <div class="k mt16">Disk · ${fmtBytes(disk)} of models</div><div class="prog mt8"><i style="width:${Math.min(100, (disk / 4e9) * 100).toFixed(0)}%;background:var(--line-strong)"></i></div></div>
       <div class="card mt16"><span class="h3">Total time</span><div class="big grad"><span data-count="${total}" data-suf=" ms">0</span></div><div class="k n">from letting go to text in the box (last dictation)</div>
         <div class="stackbar">${parts.map(([v, c], i) => `<i style="width:${(((v || 0) / sum) * 100).toFixed(1)}%;background:${c};animation-delay:${i * 80}ms"></i>`).join('')}</div></div>
-      <div class="card mt16"><span class="h3">Everything stays on your PC</span><div class="k n mt8" style="line-height:1.5">No internet needed after download. No accounts, no paid APIs. Models are saved in<br><span class="selectable" style="word-break:break-all">${esc(status.models_dir)}</span></div>
+      <div class="card mt16"><span class="h3">Everything stays on ${ctx.info?.platform === 'linux' ? 'this computer' : 'your PC'}</span><div class="k n mt8" style="line-height:1.5">No internet needed after download. No accounts, no paid APIs. Models are saved in<br><span class="selectable" style="word-break:break-all">${esc(status.models_dir)}</span></div>
         <div class="row mt12" style="gap:8px;flex-wrap:wrap">${status.models.filter((m) => m.ready).map((m) => `<button class="pillb" data-del="${m.id}" title="Delete to free ${fmtBytes(m.disk)}">${esc(m.name.split(' (')[0])} ${icon('trash')}</button>`).join('')}</div></div>
     </div></div>`;
   countAll(el);

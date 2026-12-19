@@ -34,7 +34,7 @@ export async function render(el, ctx) {
       ${row('How it works', (s.mode === 'hold' ? 'Hold to talk, let go to insert. A quick tap goes hands-free until you press again.' : 'Tap once to start, tap again to stop.') + (portal ? ' Click the pill to stop or cancel.' : ' Esc cancels.'), seg('mode', [['hold', 'Hold'], ['toggle', 'Tap to toggle']], s.mode))}
     </div>
     <div class="card set-sec" style="--i:1"><span class="lbl">Microphone</span>
-      ${row('Input device', '', `<select class="input" id="mic" style="width:300px"><option value="">${linux ? 'System' : 'Windows'} default${mics.default ? ` (${esc(mics.default)})` : ''}</option>${mics.devices.map((d) => `<option ${s.mic === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>`)}
+      ${row('Input device', '', `<select class="input" id="mic" style="width:300px"><option value="">${linux ? 'System' : 'Windows'} default${mics.default && mics.default !== 'default' ? ` (${esc(mics.default)})` : ''}</option>${mics.devices.map((d) => `<option ${s.mic === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>`)}
       ${row('Level', 'Talk and watch the bar. Aim for the middle.', `<div class="meter" style="width:220px"><i id="lvl"></i></div><button class="btn ghost sm" id="test">${testing ? 'Stop' : 'Test'}</button>`)}
     </div>
     <div class="card set-sec" style="--i:2"><span class="lbl">Writing style</span>

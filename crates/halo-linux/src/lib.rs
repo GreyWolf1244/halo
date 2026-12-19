@@ -210,6 +210,11 @@ mod imp {
         info
     }
 
+    /// Raw AT-SPI view of the focused element (diagnostics).
+    pub fn atspi_focused() -> Option<halo_core::field::AtspiFocus> {
+        atspi::focused()
+    }
+
     pub fn foreground_window() -> isize {
         if session() == SessionKind::X11 {
             x11::active_window().map(|w| w.id as isize).unwrap_or(0)

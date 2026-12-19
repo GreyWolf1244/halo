@@ -43,6 +43,9 @@ pub fn ensure(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .use_https_scheme(true)
         .visible(false)
         .build()?;
+    // Linux: tao panics if the GDK window doesn't exist yet (not shown); the
+    // input-region thread makes it click-through as soon as it is.
+    #[cfg(not(target_os = "linux"))]
     let _ = w.set_ignore_cursor_events(true);
     #[cfg(target_os = "linux")]
     let layered = linux::make_layer(&w);
@@ -116,9 +119,15 @@ pub fn start_hit_test(app: AppHandle) {
                     linux::Region::Empty
                 };
                 if last != Some(want) {
-                    last = Some(want);
+                    let (tx, rx) = std::sync::mpsc::channel();
                     let w2 = w.clone();
-                    let _ = w.run_on_main_thread(move || linux::set_region(&w2, want));
+                    let _ = w.run_on_main_thread(move || {
+                        let _ = tx.send(linux::set_region(&w2, want));
+                    });
+                    // Only remember it once GTK actually applied it (the window may not be mapped yet).
+                    if rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false) {
+                        last = Some(want);
+                    }
                 }
             }
         })
@@ -137,14 +146,15 @@ mod linux {
         Rect(i32, i32, i32, i32),
     }
 
-    pub fn set_region(w: &WebviewWindow, r: Region) {
-        let Ok(win) = w.gtk_window() else { return };
-        let Some(gdk) = win.window() else { return };
+    pub fn set_region(w: &WebviewWindow, r: Region) -> bool {
+        let Ok(win) = w.gtk_window() else { return false };
+        let Some(gdk) = win.window() else { return false };
         match r {
             Region::All => gdk.input_shape_combine_region(&gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(0, 0, 100_000, 100_000)), 0, 0),
             Region::Empty => gdk.input_shape_combine_region(&gtk::cairo::Region::create(), 0, 0),
             Region::Rect(x, y, w, h) => gdk.input_shape_combine_region(&gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(x, y, w.max(1), h.max(1))), 0, 0),
         }
+        true
     }
 
     /// On KDE / wlroots Wayland: make the pill window a layer-shell overlay so

@@ -10,7 +10,8 @@
   border: 1px solid var(--line);
   border-radius: 10px;
 }
-:root.maximized .appwin { border-radius: 0; border: 0; }
+:root.maximized .appwin, :root.native .appwin { border-radius: 0; border: 0; }
+:root.native .onb { border-radius: 0; }
 :root.solid .appwin { background-color: var(--win-solid); }
 
 /* ---------------------------------------------------------------- title bar */

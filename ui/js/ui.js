@@ -49,7 +49,7 @@ export function appBadge(appKey, app, size = 30) {
     bg = `hsl(${h} 55% 48%)`; l = (app || '?').slice(0, 1).toUpperCase();
   }
   const fg = bg === '#ffffff' ? '#0b0d1a' : '#fff';
-  return `<div class="appi" style="background:${bg};color:${fg};width:${size}px;height:${size}px;font-size:${size * 0.4}px">${esc(l)}</div>`;
+  return `<div class="appi" style="background:${bg};color:${fg};${bg === '#ffffff' ? 'box-shadow:inset 0 0 0 1px var(--line-strong);' : ''}width:${size}px;height:${size}px;font-size:${size * 0.4}px">${esc(l)}</div>`;
 }
 
 export function avatar(name, color = '#ffcf6b', size = 22) {

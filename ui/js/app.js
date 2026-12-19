@@ -136,7 +136,7 @@ function setStatus(html) {
 // ---------------------------------------------------------------- boot
 async function boot() {
   installSpringEasings();
-  if (!isTauri) document.documentElement.classList.add('solid');
+  document.documentElement.classList.add(isTauri ? 'native' : 'solid');
   [ctx.settings, ctx.info] = await Promise.all([call('settings_get'), call('app_info')]);
   applyAppearance(ctx.settings);
   wireTitlebar();

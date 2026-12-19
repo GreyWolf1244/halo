@@ -312,8 +312,11 @@ const LINUX_TERMINALS: &[&str] = &[
 /// What AT-SPI (Linux accessibility) says about the focused element.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AtspiFocus {
-    /// Role name as AT-SPI spells it: "entry", "password text", "terminal", "document web"...
+    /// Role name as the app spells it: "entry" / "text box", "password text", "terminal", "document web"...
     pub role: String,
+    /// Numeric AtspiRole (stable across toolkits); 0 when unknown.
+    #[serde(default)]
+    pub role_id: u32,
     pub name: String,
     /// Object attributes ("xml-roles", "placeholder-text", "id", "text-input-type"...).
     pub attrs: Vec<(String, String)>,
@@ -348,9 +351,37 @@ impl AtspiFocus {
 /// [`classify`] understands.
 pub fn from_atspi(a: &AtspiFocus) -> FocusInfo {
     use atspi_state::*;
-    let role = a.role.to_lowercase();
+    // Prefer the numeric role: toolkits disagree on names (GTK 4 says "text box").
+    let by_id = match a.role_id {
+        79 | 61 | 77 | 52 | 76 => "entry",
+        40 => "password text",
+        60 => "terminal",
+        95 => "document web",
+        94 => "document text",
+        82 => "document frame",
+        96 => "document email",
+        92 => "document spreadsheet",
+        93 => "document presentation",
+        11 => "combo box",
+        43 | 62 => "push button",
+        7 => "check box",
+        44 => "radio button",
+        88 => "link",
+        32 => "list item",
+        91 | 56 => "tree item",
+        35 => "menu item",
+        37 => "page tab",
+        27 => "image",
+        51 => "slider",
+        48 => "scroll bar",
+        34 => "menu bar",
+        23 | 69 | 39 | 20 | 49 | 68 => "frame",
+        73 | 85 | 109 => "section",
+        _ => "",
+    };
+    let role = if by_id.is_empty() { a.role.to_lowercase().replace('-', " ") } else { by_id.to_string() };
     let control_type = match role.as_str() {
-        "entry" | "password text" | "text" | "spin button" | "editbar" | "autocomplete" => "Edit",
+        "entry" | "text box" | "textbox" | "search box" | "password text" | "text" | "spin button" | "editbar" | "autocomplete" => "Edit",
         "terminal" => "Terminal",
         "document web" | "document text" | "document frame" | "document email" | "document spreadsheet" | "document presentation" | "paragraph" | "section" | "article" => "Document",
         "combo box" => "ComboBox",

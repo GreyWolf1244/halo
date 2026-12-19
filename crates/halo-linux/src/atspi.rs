@@ -88,15 +88,65 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Reply>) -> Result<(), String> {
             }
             r = rx.recv() => {
                 let Some(reply) = r else { break };
-                let info = match &last {
+                let mut info = match &last {
                     Some((bus, path)) => tokio::time::timeout(Duration::from_millis(400), describe(&a11y, bus, path)).await.ok().flatten(),
                     None => None,
                 };
+                // Nothing heard yet (focus was set before Halo started) or the
+                // remembered object lost focus to an app that stays quiet:
+                // look for the focused object in the active window.
+                let stale = info.as_ref().map(|i| !i.has(halo_core::field::atspi_state::FOCUSED)).unwrap_or(true);
+                if stale {
+                    if let Ok(Some(found)) = tokio::time::timeout(Duration::from_millis(350), search_focused(&a11y)).await {
+                        if let Some(d) = tokio::time::timeout(Duration::from_millis(300), describe(&a11y, &found.0, &found.1)).await.ok().flatten() {
+                            last = Some(found);
+                            info = Some(d);
+                        }
+                    }
+                }
                 let _ = reply.send(info);
             }
         }
     }
     Ok(())
+}
+
+const STATE_ACTIVE: u32 = 1;
+const STATE_FOCUSED: u32 = 12;
+
+fn has_state(states: &[u32], bit: u32) -> bool {
+    states.get((bit / 32) as usize).map(|w| w & (1 << (bit % 32)) != 0).unwrap_or(false)
+}
+
+async fn children(c: &zbus::Connection, bus: &str, path: &str) -> Vec<(String, OwnedObjectPath)> {
+    call(c, bus, path, ACC, "GetChildren", &()).await.unwrap_or_default()
+}
+
+/// Breadth-first search of the active window for the focused object.
+async fn search_focused(c: &zbus::Connection) -> Option<(String, OwnedObjectPath)> {
+    let apps = children(c, "org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root").await;
+    let mut queue: std::collections::VecDeque<(String, OwnedObjectPath)> = Default::default();
+    for (ab, ap) in apps {
+        for (fb, fp) in children(c, &ab, ap.as_str()).await {
+            let st: Vec<u32> = call(c, &fb, fp.as_str(), ACC, "GetState", &()).await.unwrap_or_default();
+            if has_state(&st, STATE_ACTIVE) {
+                queue.push_back((fb, fp));
+            }
+        }
+    }
+    let mut seen = 0;
+    while let Some((b, p)) = queue.pop_front() {
+        seen += 1;
+        if seen > 800 {
+            break;
+        }
+        let st: Vec<u32> = call(c, &b, p.as_str(), ACC, "GetState", &()).await.unwrap_or_default();
+        if has_state(&st, STATE_FOCUSED) {
+            return Some((b, p));
+        }
+        queue.extend(children(c, &b, p.as_str()).await);
+    }
+    None
 }
 
 async fn register(a11y: &zbus::Connection) {
@@ -131,6 +181,7 @@ async fn prop(c: &zbus::Connection, bus: &str, path: &str, name: &str) -> Option
 async fn describe(c: &zbus::Connection, bus: &str, path: &OwnedObjectPath) -> Option<AtspiFocus> {
     let p = path.as_str();
     let role: String = call(c, bus, p, ACC, "GetRoleName", &()).await?;
+    let role_id: u32 = call(c, bus, p, ACC, "GetRole", &()).await.unwrap_or(0);
     let states: Vec<u32> = call(c, bus, p, ACC, "GetState", &()).await.unwrap_or_default();
     let attrs: HashMap<String, String> = call(c, bus, p, ACC, "GetAttributes", &()).await.unwrap_or_default();
     let name = prop(c, bus, p, "Name").await.and_then(|v| String::try_from(v).ok()).unwrap_or_default();
@@ -163,5 +214,5 @@ async fn describe(c: &zbus::Connection, bus: &str, path: &OwnedObjectPath) -> Op
     };
     let w = |i: usize| states.get(i).copied().unwrap_or(0) as u64;
     let bits = w(0) | (w(1) << 32);
-    Some(AtspiFocus { role, name, attrs: attrs.into_iter().collect(), states: bits, exe, app_name, frame_title })
+    Some(AtspiFocus { role, role_id, name, attrs: attrs.into_iter().collect(), states: bits, exe, app_name, frame_title })
 }

@@ -16,7 +16,8 @@
 set -euo pipefail
 suffix="$1"
 # The version cargo resolves for this build (src-tauri/Cargo.lock is not committed,
-# so ask cargo; this writes the lockfile the build then uses).
+# so resolve it here; the build then uses this lockfile).
+[ -f src-tauri/Cargo.lock ] || cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
 pkgid="$(cargo pkgid --manifest-path src-tauri/Cargo.toml sherpa-onnx-sys)"
 version="${pkgid##*[@#]}"
 echo "sherpa-onnx-sys $version ($pkgid)"

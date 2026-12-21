@@ -84,6 +84,14 @@ jobs:
             ./crates/halo-win -> target
           key: halo-win-crt1
 
+      - name: Re-fetch sherpa-onnx's prebuilt libraries if the cache lost them
+        shell: bash
+        # rust-cache keeps sherpa-onnx-sys's build-script output but not the
+        # target/sherpa-onnx-prebuilt folder it points at; without the folder
+        # the link fails ("could not find native static library sherpa-onnx-c-api").
+        run: |
+          if [ ! -d src-tauri/target/sherpa-onnx-prebuilt ]; then rm -rf src-tauri/target/release/build/sherpa-onnx-sys-* src-tauri/target/release/.fingerprint/sherpa-onnx-sys-*; fi
+
       - name: Windows build env (libclang for bindgen, static CRT for llama.cpp)
         shell: bash
         run: |
@@ -133,6 +141,10 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
           key: halo-linux1
+
+      - name: Re-fetch sherpa-onnx's prebuilt libraries if the cache lost them
+        run: |
+          if [ ! -d src-tauri/target/sherpa-onnx-prebuilt ]; then rm -rf src-tauri/target/release/build/sherpa-onnx-sys-* src-tauri/target/release/.fingerprint/sherpa-onnx-sys-*; fi
 
       - name: Build dependencies
         run: |

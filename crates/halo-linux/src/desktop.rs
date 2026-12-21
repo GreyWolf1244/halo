@@ -35,7 +35,25 @@ fn pill_mode_setting(app_id: &str) -> String {
 }
 
 /// Call first thing in main(), before Tauri/GTK start.
+static LAUNCH_TIME: OnceLock<u32> = OnceLock::new();
+
+/// The X timestamp of the click that launched Halo, from the startup
+/// notification id a file manager or menu passes (DESKTOP_STARTUP_ID=..._TIME<n>).
+/// GTK takes the variable away when it starts, so `prepare` keeps it.
+pub fn launch_time() -> Option<u32> {
+    LAUNCH_TIME.get().copied()
+}
+
+fn parse_launch_time(id: &str) -> Option<u32> {
+    let t = id.rsplit_once("_TIME")?.1;
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok().filter(|&t| t != 0)
+}
+
 pub fn prepare(app_id: &str) {
+    if let Some(t) = std::env::var("DESKTOP_STARTUP_ID").ok().as_deref().and_then(parse_launch_time) {
+        let _ = LAUNCH_TIME.set(t);
+    }
     // WebKitGTK's DMA-BUF renderer shows a blank window on some GPU/driver
     // combinations (notably NVIDIA); the fallback is fine for Halo's UI.
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
@@ -218,5 +236,18 @@ mod tests {
         let e = desktop_entry(Path::new("/home/daniel/Downloads/Halo 0.1.1.AppImage"), "app.halo.dictation", "Halo", "Dictation");
         assert!(e.contains("Exec=\"/home/daniel/Downloads/Halo 0.1.1.AppImage\" %U"));
         assert!(e.contains("Icon=app.halo.dictation"));
+    }
+}
+
+#[cfg(test)]
+mod launch_time_tests {
+    use super::parse_launch_time;
+
+    #[test]
+    fn startup_id_timestamps() {
+        assert_eq!(parse_launch_time("thunar-1234-host-halo-0_TIME5551234"), Some(5551234));
+        assert_eq!(parse_launch_time("xfce4-panel/|usr|bin|halo/1234-5-host_TIME42"), Some(42));
+        assert_eq!(parse_launch_time("_TIME0"), None);
+        assert_eq!(parse_launch_time("no-time-here"), None);
     }
 }

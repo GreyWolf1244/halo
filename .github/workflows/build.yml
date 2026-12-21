@@ -156,6 +156,11 @@ jobs:
           sudo apt-get install -y xfwm4 xdotool x11-xserver-utils
           scripts/linux-drag-test.sh dist/*.AppImage screens both
 
+      - name: First-run typing on XFCE's window manager (xfwm4) - the onboarding name field must take keys straight away and after a click
+        run: |
+          sudo apt-get install -y xterm x11-utils at-spi2-core python3-gi gir1.2-atspi-2.0 python3-xlib xfonts-base
+          scripts/linux-type-test.sh dist/*.AppImage screens "on-plain on-startup off-plain"
+
       - name: Smoke test on Wayland (headless sway, layer-shell pill)
         continue-on-error: true
         run: scripts/linux-smoke-wayland.sh dist/*.AppImage screens ubuntu

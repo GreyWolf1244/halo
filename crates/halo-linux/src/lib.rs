@@ -107,6 +107,17 @@ mod imp {
     }
     pub fn set_suppress(_on: bool) {}
 
+    /// Window focus helpers for X11 (and XWayland) windows; see x11.rs.
+    pub fn make_unfocusable(xid: u32) -> Result<(), String> {
+        x11::make_unfocusable(xid)
+    }
+    pub fn activate_window(xid: u32, time: u32, pager: bool) -> Result<(), String> {
+        x11::activate_window(xid, time, pager)
+    }
+    pub fn input_focus() -> u32 {
+        x11::input_focus()
+    }
+
     #[derive(Debug, Clone, Serialize)]
     pub struct Status {
         pub session: SessionKind,

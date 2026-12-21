@@ -13,6 +13,7 @@ use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt as _, GrabMode, Grab
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 type Callback = Box<dyn Fn(HotkeyEvent) + Send + Sync>;
 
@@ -522,4 +523,74 @@ impl Pointer {
         let r = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
         Some((r.root_x as i32, r.root_y as i32, u16::from(r.mask) & u16::from(KeyButMask::BUTTON1) != 0))
     }
+}
+
+// ------------------------------------------------------------------ window focus
+//
+// Hardening that came with the v0.1.3 first-run typing fix (the typing bug
+// itself was in the onboarding page): make sure Halo's main window gets the
+// keyboard when Halo opens it, and that the pill never can. Every GTK window
+// advertises WM_TAKE_FOCUS, which xfwm4 and others read as "focusable" even
+// when the window says input = False; and Tauri's own focus request is a no-op
+// right after a window is shown on Linux.
+
+fn intern(conn: &RustConnection, name: &str) -> Option<u32> {
+    conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok().map(|r| r.atom)
+}
+
+/// Make `win` impossible to focus: WM_HINTS input = False and no
+/// WM_TAKE_FOCUS in WM_PROTOCOLS (the "No Input" model in ICCCM). Window
+/// managers then never give it the keyboard or make it the active window.
+/// Call after the window exists and before it is mapped; returns once the X
+/// server has the change.
+pub fn make_unfocusable(win: u32) -> Result<(), String> {
+    let (conn, _) = x11rb::connect(None).map_err(|e| e.to_string())?;
+    let wm_hints = u32::from(AtomEnum::WM_HINTS);
+    // WM_HINTS: flags, input, initial_state, icon_pixmap, icon_window, icon_x, icon_y, icon_mask, window_group
+    let mut hints: Vec<u32> = conn
+        .get_property(false, win, wm_hints, wm_hints, 0, 9)
+        .map_err(|e| e.to_string())?
+        .reply()
+        .ok()
+        .and_then(|r| r.value32().map(|v| v.collect()))
+        .unwrap_or_default();
+    hints.resize(9, 0);
+    hints[0] |= 1; // InputHint
+    hints[1] = 0; // input = False
+    conn.change_property32(xproto::PropMode::REPLACE, win, wm_hints, wm_hints, &hints).map_err(|e| e.to_string())?;
+    if let (Some(protocols), Some(take)) = (intern(&conn, "WM_PROTOCOLS"), intern(&conn, "WM_TAKE_FOCUS")) {
+        let have: Vec<u32> = conn
+            .get_property(false, win, protocols, AtomEnum::ATOM, 0, 64)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|v| v.collect()))
+            .unwrap_or_default();
+        let keep: Vec<u32> = have.into_iter().filter(|&a| a != take).collect();
+        conn.change_property32(xproto::PropMode::REPLACE, win, protocols, AtomEnum::ATOM, &keep).map_err(|e| e.to_string())?;
+    }
+    // Round trip: the server has applied both before we return.
+    conn.get_input_focus().map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Ask the window manager to activate `win` (raise it and give it the
+/// keyboard). `pager` sends the request as source 2 ("pager"), which window
+/// managers honour even with focus-stealing prevention on; Halo uses it only
+/// for its own main window, right after the user launched or opened it.
+pub fn activate_window(win: u32, time: u32, pager: bool) -> Result<(), String> {
+    let (conn, screen) = x11rb::connect(None).map_err(|e| e.to_string())?;
+    let root = conn.setup().roots[screen].root;
+    let atom = intern(&conn, "_NET_ACTIVE_WINDOW").ok_or("no _NET_ACTIVE_WINDOW")?;
+    let data = xproto::ClientMessageData::from([if pager { 2 } else { 1 }, time, 0, 0, 0]);
+    let ev = xproto::ClientMessageEvent::new(32, win, atom, data);
+    conn.send_event(false, root, xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY, ev)
+        .map_err(|e| e.to_string())?;
+    conn.get_input_focus().map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The window that has the keyboard right now (0 = none / pointer root).
+pub fn input_focus() -> u32 {
+    let Ok((conn, _)) = x11rb::connect(None) else { return 0 };
+    conn.get_input_focus().ok().and_then(|c| c.reply().ok()).map(|r| r.focus).unwrap_or(0)
 }

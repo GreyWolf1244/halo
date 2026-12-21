@@ -57,18 +57,37 @@ export function start(ctx, onFinish) {
         <div class="sub">Hold a key, talk, let go, and polished text appears wherever you're typing. Speech recognition, cleanup and everything else run right here ${ctx.info?.platform === 'linux' ? 'on this computer' : 'on your PC'}.</div>
         <div class="box"><input class="input" id="oname" placeholder="What should Halo call you?" value="${esc(st.name)}"></div>
         <div class="onb-actions"><button class="btn" id="go">Get started</button></div>`;
-      $('#oname', p).focus();
+      const name = $('#oname', p);
+      // Put the caret in the name field now, and again whenever the window
+      // gets the keyboard while this step is showing (on Linux the window
+      // can be shown a moment before the desktop hands it the keyboard).
+      const focusName = () => { if (STEPS[st.i] === 'welcome' && name.isConnected && document.activeElement !== name) name.focus({ preventScroll: true }); };
+      focusName();
+      setTimeout(focusName, 600); // after the slide-in
+      window.addEventListener('focus', focusName);
+      st.offs.push(() => window.removeEventListener('focus', focusName));
+      let going = false;
       const go = async () => {
-        st.name = $('#oname', p).value.trim();
-        await ctx.setSettings({ user_name: st.name });
-        // Start downloads now; they continue while you set up the rest.
-        st.models = await ctx.call('models_status');
-        const need = ['stt', 'speaker', 'llm-1.5b'].filter((id) => !st.models.models.find((m) => m.id === id).ready);
-        if (need.length) ctx.call('model_download', { ids: need }).catch(() => {});
-        next();
+        if (going) return;
+        going = true;
+        try {
+          st.name = name.value.trim();
+          await ctx.setSettings({ user_name: st.name });
+          // Start downloads now; they continue while you set up the rest.
+          st.models = await ctx.call('models_status');
+          const need = ['stt', 'speaker', 'llm-1.5b'].filter((id) => !st.models.models.find((m) => m.id === id).ready);
+          if (need.length) ctx.call('model_download', { ids: need }).catch(() => {});
+          next();
+        } catch (e) {
+          going = false;
+          ctx.toast(String(e));
+        }
       };
       $('#go', p).onclick = go;
-      $('#oname', p).onkeydown = (e) => e.key === 'Enter' && go();
+      // Enter = Get started. (v0.1.2 used `onkeydown = (e) => e.key === 'Enter' && go()`,
+      // which returns false for every other key, and a false return from an
+      // on-handler cancels the keystroke: nothing could be typed here.)
+      name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
     },
     async mic(p) {
       const mics = await ctx.call('mic_list');

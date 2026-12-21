@@ -1,6 +1,7 @@
 // UI logic tests (no browser needed): word diff, stats math (JS twin of
 // halo-core), pill edge geometry, spring easing generation.
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
 import { diffWords, diffSummary, computeStats, nearestEdge, pillRect, edgePos, fmtMinutes, fmtMs, weekday, wordCount } from '../ui/js/logic.js';
 import { springCurve } from '../ui/js/motion.js';
 
@@ -51,6 +52,24 @@ t('formatters', () => {
   assert.equal(fmtMinutes(564), '9.4 h');
   assert.equal(fmtMs(420), '420 ms');
   assert.equal(fmtMs(1100), '1.1 s');
+});
+
+t('no on-handler swallows keystrokes (v0.1.2 onboarding name field bug)', () => {
+  // `el.onkeydown = (e) => e.key === 'Enter' && go()` returns false for every
+  // other key, and a false return from an on-handler cancels the event: the
+  // field can't be typed into. Handlers for key/input events must not return
+  // a boolean expression.
+  const dir = new URL('../ui/js/', import.meta.url);
+  const files = [];
+  const walk = (u) => { for (const e of readdirSync(u, { withFileTypes: true })) { const c = new URL(e.name + (e.isDirectory() ? '/' : ''), u); e.isDirectory() ? walk(c) : e.name.endsWith('.js') && files.push(c); } };
+  walk(dir);
+  const bad = [];
+  const re = /\.on(keydown|keypress|keyup|beforeinput|input|paste|compositionstart)\s*=\s*(\([^)]*\)|\w+)\s*=>\s*(?!\{)[^;\n]*(&&|\|\||===|!==|==|!=|\bfalse\b)/;
+  for (const f of files) readFileSync(f, 'utf8').split('\n').forEach((line, i) => { if (re.test(line)) bad.push(`${f.pathname.split('/ui/')[1]}:${i + 1}: ${line.trim()}`); });
+  assert.deepEqual(bad, [], 'key handlers that may return false:\n' + bad.join('\n'));
+  // And the pattern itself is caught.
+  assert.ok(re.test("$('#oname', p).onkeydown = (e) => e.key === 'Enter' && go();"));
+  assert.ok(!re.test("name.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });"));
 });
 
 console.log(`\n${n} UI test groups passed`);

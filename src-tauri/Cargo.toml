@@ -1,6 +1,6 @@
 [package]
 name = "halo"
-version = "0.1.2"
+version = "0.1.3"
 description = "Halo: hold a key, talk, and polished text appears where you're typing. Fully on-device."
 authors = ["Halo"]
 license = "MIT"
@@ -43,6 +43,8 @@ tar = "0.4"
 [target.'cfg(target_os = "linux")'.dependencies]
 halo-linux = { path = "../crates/halo-linux" }
 gtk = "0.19"
+# X window ids and server time, to give the main window the keyboard (and keep it off the pill).
+gdkx11 = "0.19"
 # Per-webview settings for the pill (no GPU compositing in the X11 overlay).
 webkit2gtk = { version = "3", features = ["v2_38"] }
 

@@ -1,6 +1,8 @@
 mod audio;
 mod commands;
 mod db;
+#[cfg(target_os = "linux")]
+mod focus;
 mod llm;
 mod models;
 mod overlay;
@@ -62,6 +64,10 @@ pub fn show_main(app: &AppHandle, page: Option<&str>) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        // On Linux set_focus() does nothing until the show has gone through,
+        // and xfwm4 & co. ignore focus requests without a timestamp.
+        #[cfg(target_os = "linux")]
+        focus::activate(app, "main");
     }
     if let Some(p) = page {
         let _ = app.emit_to("main", "halo://navigate", p);
@@ -204,16 +210,18 @@ pub fn run() {
             if settings.paused {
                 tray::set_paused(&handle, true);
             }
+            // The main window goes up first so it is the window the launch
+            // (and the desktop's startup notification) belongs to; the pill
+            // comes after and never takes the keyboard.
+            let minimized = std::env::args().any(|a| a == "--minimized");
+            if !minimized {
+                show_main(&handle, None);
+            }
             if let Err(e) = overlay::ensure(&handle) {
                 eprintln!("[halo] overlay: {e}");
             }
             overlay::start_hit_test(handle.clone());
             warm(&handle);
-
-            let minimized = std::env::args().any(|a| a == "--minimized");
-            if !minimized {
-                show_main(&handle, None);
-            }
             // For screenshots / smoke tests: open a page once the UI is up.
             if let Ok(page) = std::env::var("HALO_START_PAGE") {
                 if !page.is_empty() {

@@ -103,6 +103,9 @@ pub fn ensure(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let _ = w.set_ignore_cursor_events(true);
     #[cfg(target_os = "linux")]
     let layered = linux::make_layer(&w);
+    // Never the keyboard's: not on map, not on click, not as the active window.
+    #[cfg(target_os = "linux")]
+    crate::focus::make_unfocusable(&w);
     #[cfg(not(target_os = "linux"))]
     let layered = false;
     if tight {

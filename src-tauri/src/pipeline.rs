@@ -230,6 +230,11 @@ pub fn on_hotkey(app: &AppHandle, ev: HotkeyEvent) {
 // ------------------------------------------------------------------ session
 
 pub fn start(app: &AppHandle) {
+    // The press time, not when the mic and focus lookup are ready: looking up
+    // the focused field can take a while (UI Automation into Halo's own
+    // WebView2 page took about a second in CI), and a hold measured from
+    // after that would look like a quick tap and latch hands-free mode.
+    let pressed_at = Instant::now();
     let st = app.state::<AppState>();
     let fake = test_transcript().is_some();
     if !fake && !models::is_ready(&st.models_dir, &models::STT) {
@@ -257,7 +262,7 @@ pub fn start(app: &AppHandle) {
     let stop = Arc::new(AtomicBool::new(false));
     let live = rec.live.clone();
     let live_speaker = Arc::new(Mutex::new(None));
-    *st.session.lock().unwrap() = Some(Session { rec, started: Instant::now(), stop: stop.clone(), target: target.clone(), latched: false, live_speaker: live_speaker.clone() });
+    *st.session.lock().unwrap() = Some(Session { rec, started: pressed_at, stop: stop.clone(), target: target.clone(), latched: false, live_speaker: live_speaker.clone() });
     platform::set_active(true);
     tray::set_listening(app, true);
     state(app, "listening", json!({ "target": target_json(&target), "latched": false }));

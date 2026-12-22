@@ -176,6 +176,11 @@ function WaitLog($pattern, $ms = 8000) {
   while ($sw.ElapsedMilliseconds -lt $ms) { $m = [regex]::Match((LogText), $pattern); if ($m.Success) { return $m }; Start-Sleep -Milliseconds 200 }
   return $null
 }
+function WaitLogAfter($pos, $pattern, $ms = 8000) {
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.ElapsedMilliseconds -lt $ms) { $t = LogText; if ($t.Length -gt $pos -and $t.Substring($pos) -match $pattern) { return $true }; Start-Sleep -Milliseconds 200 }
+  return $false
+}
 # Click Halo's own title bar so its window is really in front (no control there).
 function HaloInFront($p) {
   $h = Main $p
@@ -427,8 +432,11 @@ if ($Only -ne "pill" -and $Only -ne "keys") {
     [W]::Click($cx, $cy)
     Start-Sleep -Milliseconds 700
     Check ([W]::Pid([W]::GetForegroundWindow()) -eq $p.Id) "insert test: Halo's window is in front"
+    $pos = (LogText).Length
     $t = HoldDictKey 900 "win-dict-onboarding-held"
-    Start-Sleep -Milliseconds 2500
+    WaitLogAfter $pos '"phase":"inserted"' 10000 | Out-Null
+    Start-Sleep -Milliseconds 1500
+    Check (-not ((LogText).Substring($pos) -match '"latched":true')) "a 0.9 s hold in Halo's window counts as a hold, not a hands-free tap"
     Shot "win-dict-onboarding-inserted" | Out-Null
     $s = Summ $t
     $all = LogText
@@ -443,8 +451,8 @@ if ($Only -ne "pill" -and $Only -ne "keys") {
     # (Not Esc while Right Alt is held: with Alt down that is Windows' own Alt+Esc window switch.)
     $before = (LogText).Length
     [W]::Tap(0xA5, $true, 120)
-    Start-Sleep -Milliseconds 900
-    $lat = (LogText).Substring($before) -match '"latched":true'
+    $lat = WaitLogAfter $before '"latched":true' 5000
+    Start-Sleep -Milliseconds 500
     Check $lat "a quick tap with Halo in front starts hands-free dictation"
     [W]::Tap(0x1B, $false, 60)
     Start-Sleep -Milliseconds 2500

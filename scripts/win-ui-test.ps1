@@ -134,7 +134,7 @@ $script:launches = 0
 function Launch($extra = @{}) {
   Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Milliseconds 500
-  foreach ($k in "HALO_NO_PAGE_KEYS", "HALO_NO_REHOOK", "HALO_TEST_TRANSCRIPT") { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+  foreach ($k in "HALO_NO_PAGE_KEYS", "HALO_NO_REHOOK", "HALO_REHOOK_EVERY_MS", "HALO_TEST_TRANSCRIPT") { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
   $env:HALO_START_PAGE = "settings"
   $env:HALO_DEBUG_KEYS = "1"
   foreach ($k in $extra.Keys) { Set-Item "env:$k" $extra[$k] }
@@ -143,6 +143,9 @@ function Launch($extra = @{}) {
   $script:errlog = Join-Path (Resolve-Path $Out) "halo-stderr-$($script:launches).log"
   $p = Start-Process -FilePath $Exe -PassThru -RedirectStandardError $script:errlog
   Start-Sleep -Seconds 14
+  # A cold first start can take longer: wait for the pill and the main window.
+  for ($i = 0; $i -lt 40 -and -not ((Pill $p) -and (Main $p)); $i++) { Start-Sleep -Milliseconds 750 }
+  if ($i -gt 0) { Start-Sleep -Seconds 3; Write-Host "launch $($script:launches): waited $([int]($i * 0.75)) s more for Halo's windows" }
   return $p
 }
 
@@ -355,17 +358,29 @@ if ($Only -ne "pill") {
 if ($Only -ne "pill" -and $Only -ne "keys") {
   $diag = New-Object System.Collections.ArrayList
   # Diagnostics first (never fail): Halo in front, page fallback off.
-  foreach ($case in @(@{ name = "hook only, no re-hook"; env = @{ HALO_NO_PAGE_KEYS = "1"; HALO_NO_REHOOK = "1" } }, @{ name = "hook only, re-hook on focus"; env = @{ HALO_NO_PAGE_KEYS = "1" } })) {
+  foreach ($case in @(
+      @{ name = "hook only, no re-hook"; env = @{ HALO_NO_PAGE_KEYS = "1"; HALO_NO_REHOOK = "1" } },
+      @{ name = "hook only, re-hook on focus"; env = @{ HALO_NO_PAGE_KEYS = "1" } },
+      @{ name = "hook only, re-hook every 100 ms"; env = @{ HALO_NO_PAGE_KEYS = "1"; HALO_REHOOK_EVERY_MS = "100" } },
+      @{ name = "hook only, plus a hook in another process installed after Halo is in front"; env = @{ HALO_NO_PAGE_KEYS = "1" }; late = $true })) {
     Seed
     $p = Launch $case.env
     $front = HaloInFront $p
+    $late = $null; $lateLog = Join-Path (Resolve-Path $Out) "ext-hook-late.log"
+    if ($case.late) {
+      $late = Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $extPs, $lateLog -PassThru -WindowStyle Hidden
+      Start-Sleep -Seconds 5
+      $front = $front -and ([W]::Pid([W]::GetForegroundWindow()) -eq $p.Id)
+    }
     $e0 = ExtCount
     $t = HoldDictKey 900
     $s = Summ $t
     $ex = ExtSince $e0
     $extA5 = @($ex | Where-Object { $_ -match "vk=0xa5" }).Count
     $extFg = (@($ex | Where-Object { $_ -match "vk=0xa5" } | ForEach-Object { if ($_ -match "fg_pid=(\d+)") { $matches[1] } }) | Select-Object -Unique) -join ','
-    $line = "DIAG  {0}: halo in front={1}; halo hook saw Right Alt {2}x; dictation downs {3} ({4}); other-process hook saw Right Alt {5}x (fg {6}, halo {7}); rehooks logged {8}" -f $case.name, $front, $s.Hook, $s.Downs, $s.Src, $extA5, $extFg, $p.Id, ([regex]::Matches((LogText), "re-installed")).Count
+    $lateA5 = ""
+    if ($late) { Stop-Process -Id $late.Id -Force -ErrorAction SilentlyContinue; $lateA5 = "; hook installed after Halo in front saw Right Alt $(@(Get-Content $lateLog -ErrorAction SilentlyContinue | Where-Object { $_ -match 'vk=0xa5' }).Count)x ($(@(Get-Content $lateLog -ErrorAction SilentlyContinue).Count) lines)" }
+    $line = "DIAG  {0}: halo in front={1}; halo hook saw Right Alt {2}x; dictation downs {3} ({4}); hook installed before Halo saw Right Alt {5}x (fg {6}, halo {7}); rehooks logged {8}{9}" -f $case.name, $front, $s.Hook, $s.Downs, $s.Src, $extA5, $extFg, $p.Id, ([regex]::Matches((LogText), "re-install")).Count, $lateA5
     Write-Host $line; [void]$diag.Add($line)
   }
 
@@ -425,13 +440,14 @@ if ($Only -ne "pill" -and $Only -ne "keys") {
     Check ($all -match '"phase":"inserted"') "insert test: pipeline reports the text inserted"
     Check ($last -match [regex]::Escape($phrase)) "dictation lands in Halo's own onboarding box (box: '$last')"
 
-    # D: Esc while the key is held cancels: nothing more is inserted.
+    # D: Esc cancels: a quick tap starts hands-free dictation, Esc stops it, nothing more is inserted.
+    # (Not Esc while Right Alt is held: with Alt down that is Windows' own Alt+Esc window switch.)
     $before = (LogText).Length
-    [W]::Key(0xA5, $true, $true)
-    Start-Sleep -Milliseconds 600
+    [W]::Tap(0xA5, $true, 120)
+    Start-Sleep -Milliseconds 900
+    $lat = (LogText).Substring($before) -match '"latched":true'
+    Check $lat "a quick tap with Halo in front starts hands-free dictation"
     [W]::Tap(0x1B, $false, 60)
-    Start-Sleep -Milliseconds 300
-    [W]::Key(0xA5, $false, $true)
     Start-Sleep -Milliseconds 2500
     $t = (LogText).Substring($before)
     $vals = [regex]::Matches((LogText), 'page: obox value "(.*)"') | ForEach-Object { $_.Groups[1].Value }

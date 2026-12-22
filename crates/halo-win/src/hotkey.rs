@@ -14,7 +14,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    SetTimer, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER,
 };
 
 type Callback = Box<dyn Fn(HotkeyEvent) + Send + Sync>;
@@ -255,8 +256,25 @@ pub fn start_hook(cb: Callback) -> Result<(), String> {
                     return;
                 }
             };
+            // HALO_REHOOK_EVERY_MS (CI diagnostics): re-install on a timer too.
+            let every: u32 = std::env::var("HALO_REHOOK_EVERY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if every > 0 {
+                SetTimer(None, 0, every, None);
+            }
+            let mut timer_rehooks = 0u32;
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.hwnd.0.is_null() && msg.message == WM_TIMER && every > 0 {
+                    if let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0) {
+                        let _ = UnhookWindowsHookEx(hook);
+                        hook = h;
+                        timer_rehooks += 1;
+                        if DEBUG.load(Ordering::Relaxed) && timer_rehooks % 25 == 1 {
+                            eprintln!("[halo] hook: timer re-install #{timer_rehooks} (fg_pid={})", foreground_pid());
+                        }
+                    }
+                    continue;
+                }
                 if msg.hwnd.0.is_null() && msg.message == WM_REHOOK {
                     // New hook first, then drop the old one, so no key slips through.
                     match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0) {

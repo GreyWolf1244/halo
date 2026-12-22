@@ -461,20 +461,58 @@ pub fn show(w: &WebviewWindow) {
     }
 }
 
-/// Windows: click-through on or off. The window stays WS_EX_LAYERED the whole
-/// time (as tao made it at start, which is how it is known to draw) and only
-/// WS_EX_TRANSPARENT comes and goes: layered + transparent passes the mouse
-/// to whatever is underneath.
+/// Windows: click-through on or off, set directly on the window (never through
+/// tao; see `show`).
+///
+/// On: WS_EX_LAYERED | WS_EX_TRANSPARENT, which passes the mouse to whatever
+/// is underneath. Off: BOTH styles go, exactly the state tao itself gives a
+/// transparent window that takes the mouse.
+///
+/// v0.1.4/v0.1.5 only removed WS_EX_TRANSPARENT and left the window layered.
+/// A layered window that never had SetLayeredWindowAttributes or
+/// UpdateLayeredWindow called on it (tao calls neither) is hit-tested by the
+/// alpha of its own redirection surface, and WebView2 draws the page
+/// somewhere else (its own child/visual), so that surface is fully
+/// transparent: every pixel of the pill let the mouse straight through and
+/// the pill could not be grabbed (Windows only; CI drag test).
+///
+/// SWP_FRAMECHANGED makes Windows pick up the new extended style now;
+/// SWP_ASYNCWINDOWPOS keeps this (non-UI) thread from waiting on the UI
+/// thread. Neither shows, hides, moves nor re-orders the window.
 #[cfg(target_os = "windows")]
 fn set_click_through(w: &WebviewWindow, on: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+    // HALO_PILL_KEEP_LAYERED=1: the v0.1.4/v0.1.5 behaviour (CI diagnostics only).
+    static KEEP_LAYERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep_layered = *KEEP_LAYERED.get_or_init(|| std::env::var_os("HALO_PILL_KEEP_LAYERED").is_some());
     if let Ok(h) = w.hwnd() {
         let hwnd = h.0 as windows_sys::Win32::Foundation::HWND;
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let new = if on { ex | WS_EX_TRANSPARENT | WS_EX_LAYERED } else { (ex | WS_EX_LAYERED) & !WS_EX_TRANSPARENT };
+            let new = if on {
+                ex | WS_EX_TRANSPARENT | WS_EX_LAYERED
+            } else if keep_layered {
+                (ex | WS_EX_LAYERED) & !WS_EX_TRANSPARENT
+            } else {
+                ex & !(WS_EX_TRANSPARENT | WS_EX_LAYERED)
+            };
             if new != ex {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new as isize);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+                );
+            }
+            if crate::pipeline::debug_keys() {
+                eprintln!("[halo] pill: click-through {} ex=0x{:08x} -> 0x{:08x}", if on { "on" } else { "off" }, ex, new);
             }
         }
     }

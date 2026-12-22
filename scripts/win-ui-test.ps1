@@ -21,8 +21,16 @@
      after Halo is in front, to show which hooks run while Halo is in front.
      (Dec 2026 on the runner: none run, Halo's included, unless a hook from
      another process was installed after Halo came to the front.)
+  4. Dragging the pill (real SendInput mouse: hover, button down on the pill,
+     move in steps, release): bottom centre -> right edge, then -> top. The
+     page reports where the pill docked (HALO_DEBUG_KEYS=1) and screenshots
+     must show it gone from the old spot and drawn at the new one. Clicks on
+     empty overlay area must still reach the window behind (a small WinForms
+     window that logs its clicks), before and after the drags. Diagnostic
+     first (never fails): the same drag with HALO_PILL_KEEP_LAYERED=1, the
+     v0.1.4/v0.1.5 click-through, which left the pill ungrabbable.
 
-  Usage: scripts/win-ui-test.ps1 -Exe path\to\halo.exe -Out screens [-Only pill|keys|dict]
+  Usage: scripts/win-ui-test.ps1 -Exe path\to\halo.exe -Out screens [-Only pill|keys|dict|drag]
   Exit code 0 = every check passed. Prints a diagnostic table either way.
 #>
 param(
@@ -59,8 +67,28 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+  [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint n, INPUT[] inputs, int size);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public MOUSEINPUT mi; }
+  static uint Mouse(uint flags, int x, int y) {
+    var i = new INPUT[1]; i[0].type = 0; i[0].mi.dwFlags = flags;
+    if ((flags & 0x8000) != 0) {
+      int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
+      i[0].mi.dx = (int)((x * 65535L + (w - 1) / 2) / Math.Max(1, w - 1));
+      i[0].mi.dy = (int)((y * 65535L + (h - 1) / 2) / Math.Max(1, h - 1));
+    }
+    return SendInput(1, i, Marshal.SizeOf(typeof(INPUT)));
+  }
+  // SendInput mouse: absolute move (primary screen px), left button down / up.
+  public static uint MoveTo(int x, int y) { return Mouse(0x8001, x, y); }
+  public static uint LeftDown() { return Mouse(0x0002, 0, 0); }
+  public static uint LeftUp() { return Mouse(0x0004, 0, 0); }
+  public static IntPtr Under(int x, int y) { var p = new POINT(); p.X = x; p.Y = y; return GetAncestor(WindowFromPoint(p), 2); }
   public static List<IntPtr> Windows(uint pid) {
     var list = new List<IntPtr>();
     EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid) list.Add(h); return true; }, IntPtr.Zero);
@@ -77,6 +105,7 @@ public static class W {
 [W]::SetProcessDPIAware() | Out-Null
 
 $fails = New-Object System.Collections.ArrayList
+function Want($part) { return (-not $Only) -or ($Only -eq $part) }
 function Check($ok, $what) {
   if ($ok) { Write-Host "PASS  $what" } else { Write-Host "FAIL  $what"; [void]$fails.Add($what) }
 }
@@ -270,7 +299,9 @@ Seed
 $p = Launch
 Dump $p "after launch"
 
-if ($Only -ne "keys") {
+function HideMain() { $m = Main $p; if ($m) { [W]::ShowWindow($m, 6) | Out-Null }; Start-Sleep -Milliseconds 700 }
+
+if (Want "pill") {
   $pill = Pill $p
   Check ($pill -ne $null) "pill window exists"
   if ($pill) {
@@ -280,7 +311,6 @@ if ($Only -ne "keys") {
   }
   # Minimize the main window so the pill's spot shows the desktop behind it,
   # the same as after Halo quits (the reference screenshot).
-  function HideMain() { $m = Main $p; if ($m) { [W]::ShowWindow($m, 6) | Out-Null }; Start-Sleep -Milliseconds 700 }
   HideMain
   $box = PillBox
   [W]::SetCursorPos(5, 5) | Out-Null
@@ -309,12 +339,13 @@ if ($Only -ne "keys") {
     $d1 = PixDiff $with $without $box; $d2 = PixDiff $hover $without $box; $d3 = PixDiff $after $without $box; $d4 = PixDiff $err $without $box
     Write-Host ("pill spot changed pixels: idle {0:P1}, hover {1:P1}, after hover {2:P1}, hotkey {3:P1}" -f $d1, $d2, $d3, $d4)
     Check ($d1 -gt 0.05) "pill is drawn (idle)"
+    Check ($d2 -gt 0.05) "pill is drawn while the cursor is on it (click-through off)"
     Check ($d3 -gt 0.05) "pill is drawn after hover"
     Check ($d4 -gt 0.05) "pill is drawn after the hotkey (error state)"
   }
 }
 
-if ($Only -ne "pill") {
+if (Want "keys") {
   Seed
   $p = Launch
   # A: Halo in front. Click Change, press F8.
@@ -361,8 +392,8 @@ if ($Only -ne "pill") {
   Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
 }
 
-if ($Only -ne "pill" -and $Only -ne "keys") {
-  $diag = New-Object System.Collections.ArrayList
+$diag = New-Object System.Collections.ArrayList
+if (Want "dict") {
   # Diagnostics first (never fail): Halo in front, page fallback off.
   foreach ($case in @(
       @{ name = "hook only (page fallback off)"; env = @{ HALO_NO_PAGE_KEYS = "1" } },
@@ -463,11 +494,164 @@ if ($Only -ne "pill" -and $Only -ne "keys") {
     Check (-not ($t -match '"phase":"inserted"') -and $last2 -eq $last) "nothing inserted after Esc (box: '$last2')"
   }
   Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
-  Write-Host ""
-  $diag | ForEach-Object { Write-Host $_ }
+}
+
+
+# ---------------------------------------------------------------- 4. dragging the pill
+# A small window of another process behind the overlay that logs its clicks.
+$clickLog = Join-Path (Resolve-Path $Out) "click-target.log"
+$clickPs = Join-Path (Resolve-Path $Out) "click-target.ps1"
+@'
+param($LogPath)
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$f = New-Object System.Windows.Forms.Form
+$f.Text = "Halo click target"
+$f.StartPosition = "Manual"
+$f.Location = New-Object System.Drawing.Point(200, 150)
+$f.Size = New-Object System.Drawing.Size(420, 260)
+$f.BackColor = [System.Drawing.Color]::FromArgb(40, 120, 200)
+$f.Add_MouseDown({ param($s, $e) Add-Content -Path $LogPath -Value ("click {0} {1}" -f $e.X, $e.Y) })
+$f.Add_Shown({ Add-Content -Path $LogPath -Value "shown" })
+[System.Windows.Forms.Application]::Run($f)
+'@ | Set-Content -Encoding UTF8 $clickPs
+$script:target = $null
+function StartTarget() {
+  if ($script:target -and -not $script:target.HasExited) { return }
+  Remove-Item $clickLog -ErrorAction SilentlyContinue
+  $script:target = Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", $clickPs, $clickLog -PassThru
+  for ($i = 0; $i -lt 30 -and -not ((Test-Path $clickLog) -and ((Get-Content $clickLog) -contains "shown")); $i++) { Start-Sleep -Milliseconds 300 }
+  Start-Sleep -Milliseconds 500
+}
+function TargetWin() { if ($script:target) { [W]::Windows([uint32]$script:target.Id) | Where-Object { [W]::Text($_) -eq "Halo click target" } | Select-Object -First 1 } }
+# Click empty overlay area over the target window: the click must reach it.
+function ClickThrough($tag) {
+  $h = TargetWin
+  if (-not $h) { Check $false "click-through ($tag): click target window is up"; return }
+  $r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null
+  $x = [int](($r.L + $r.R) / 2); $y = [int](($r.T + $r.B) / 2) + 20
+  $n0 = @(Get-Content $clickLog | Where-Object { $_ -like "click*" }).Count
+  $under = [W]::Under($x, $y)
+  [W]::MoveTo($x, $y) | Out-Null; Start-Sleep -Milliseconds 300
+  [W]::LeftDown() | Out-Null; Start-Sleep -Milliseconds 60; [W]::LeftUp() | Out-Null
+  Start-Sleep -Milliseconds 700
+  $n1 = @(Get-Content $clickLog | Where-Object { $_ -like "click*" }).Count
+  $fg = [W]::GetForegroundWindow()
+  Write-Host ("click-through ({0}): at {1},{2} window under point '{3}' pid {4}; target got {5} click(s); foreground '{6}' pid {7} (target pid {8})" -f $tag, $x, $y, [W]::Text($under), [W]::Pid($under), ($n1 - $n0), [W]::Text($fg), [W]::Pid($fg), $script:target.Id)
+  Check (($n1 - $n0) -eq 1) "click-through ($tag): a click on empty overlay area reaches the window behind"
+  Check ([W]::Pid($fg) -eq $script:target.Id) "click-through ($tag): the window behind gets focus"
+}
+# Last "pill at ..." line Halo's overlay page logged after $pos.
+function PillPos($pos, $why, $ms = 8000) {
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.ElapsedMilliseconds -lt $ms) {
+    $t = LogText
+    if ($t.Length -gt $pos) {
+      $m = [regex]::Matches($t.Substring($pos), "page: pill at (\w+) (-?\d+) (-?\d+) (\d+) (\d+) dpr ([\d.]+) \(($why)\)")
+      if ($m.Count) {
+        $g = $m[$m.Count - 1].Groups
+        $pw = Pill $p; $r = New-Object W+RECT; [W]::GetWindowRect($pw, [ref]$r) | Out-Null
+        $d = [double]$g[6].Value
+        $o = @{ Edge = $g[1].Value; X = [int]$r.L + [int]([double]$g[2].Value * $d); Y = [int]$r.T + [int]([double]$g[3].Value * $d); W = [int]([double]$g[4].Value * $d); H = [int]([double]$g[5].Value * $d) }
+        $o.CX = $o.X + [int]($o.W / 2); $o.CY = $o.Y + [int]($o.H / 2)
+        return $o
+      }
+    }
+    Start-Sleep -Milliseconds 200
+  }
+  return $null
+}
+function Box($q, $pad = 3) { return @{ X = [Math]::Max(0, $q.X - $pad); Y = [Math]::Max(0, $q.Y - $pad); W = $q.W + 2 * $pad; H = $q.H + 2 * $pad } }
+# Press on the pill, move in steps to (tx, ty), release. Returns the log since.
+function DragPill($from, $tx, $ty, $steps = 30) {
+  $pos = (LogText).Length
+  $under = [W]::Under($from.CX, $from.CY)
+  [W]::MoveTo($from.CX, $from.CY) | Out-Null
+  Start-Sleep -Milliseconds 400   # hover: click-through switches off under the cursor
+  $under2 = [W]::Under($from.CX, $from.CY)
+  Write-Host ("drag from {0},{1}: window under the pill before hover '{2}' ({3}), while hovered '{4}' ({5})" -f $from.CX, $from.CY, [W]::Text($under), [W]::Cls($under), [W]::Text($under2), [W]::Cls($under2))
+  [W]::LeftDown() | Out-Null
+  Start-Sleep -Milliseconds 150
+  for ($i = 1; $i -le $steps; $i++) {
+    $x = [int]($from.CX + ($tx - $from.CX) * $i / $steps); $y = [int]($from.CY + ($ty - $from.CY) * $i / $steps)
+    [W]::MoveTo($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 25
+  }
+  Start-Sleep -Milliseconds 200
+  [W]::LeftUp() | Out-Null
+  Start-Sleep -Milliseconds 300
+  [W]::MoveTo(5, 5) | Out-Null
+  return $pos
+}
+
+if (Want "drag") {
+  $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+  # Diagnostic (never fails): the v0.1.4/v0.1.5 click-through (window stays layered).
+  Seed
+  $p = Launch @{ HALO_PILL_KEEP_LAYERED = "1" }
+  HideMain
+  $q0 = PillPos 0 "boot"
+  if ($q0) {
+    $pos = DragPill $q0 ($wa.Right - 6) ([int]($wa.Top + $wa.Height * 0.45))
+    $t = (LogText).Substring($pos)
+    $q1 = PillPos $pos "docked" 4000
+    $line = "DIAG  drag with the v0.1.5 click-through (window stays WS_EX_LAYERED): page saw pointerdown={0}, orb={1}, docked at '{2}'" -f ($t -match "pill drag start"), ($t -match "pill drag orb"), $(if ($q1) { $q1.Edge } else { "(no report: not moved)" })
+    Write-Host $line; [void]$diag.Add($line)
+  }
+
+  Seed
+  $p = Launch
+  HideMain
+  StartTarget
+  ClickThrough "idle, before any drag"
+  $q0 = PillPos 0 "boot"
+  Check ($q0 -ne $null -and $q0.Edge -eq "bottom") "drag: the pill starts docked at the bottom ($($q0.Edge))"
+  if ($q0) {
+    [W]::MoveTo(5, 5) | Out-Null; Start-Sleep -Milliseconds 500
+    $s0 = Shot "win-drag-0-bottom"
+    # Bottom centre -> right edge.
+    $pos = DragPill $q0 ($wa.Right - 6) ([int]($wa.Top + $wa.Height * 0.45))
+    $t = (LogText).Substring($pos)
+    Check ($t -match "pill drag start") "drag: pressing the pill starts a drag (the pill takes the mouse)"
+    Check ($t -match "pill drag orb") "drag: pulled away from its edge the pill morphs into the orb"
+    $q1 = PillPos $pos "docked"
+    Check ($q1 -ne $null -and $q1.Edge -eq "right") "drag: released at the right edge, the pill docks right (got '$($q1.Edge)')"
+    if ($q1) {
+      Write-Host ("pill now at {0},{1} {2}x{3} (screen px)" -f $q1.X, $q1.Y, $q1.W, $q1.H)
+      Check ($q1.H -gt $q1.W -and ($wa.Right - ($q1.X + $q1.W)) -lt 40) "drag: docked right it stands upright against the right edge ($($q1.W)x$($q1.H), $($wa.Right - ($q1.X + $q1.W)) px in)"
+      Start-Sleep -Milliseconds 400
+      $s1 = Shot "win-drag-1-right"
+      $gone = PixDiff $s0 $s1 (Box $q0); $there = PixDiff $s0 $s1 (Box $q1)
+      Write-Host ("screen: bottom spot changed {0:P1}, right spot changed {1:P1}" -f $gone, $there)
+      Check ($gone -gt 0.15) "drag: the pill is gone from the bottom on screen"
+      Check ($there -gt 0.15) "drag: the pill is drawn at the right edge on screen"
+      # Right edge -> top.
+      $pos = DragPill $q1 ([int]($wa.Left + $wa.Width * 0.6)) ($wa.Top + 6)
+      $q2 = PillPos $pos "docked"
+      Check ($q2 -ne $null -and $q2.Edge -eq "top") "drag: released at the top, the pill docks to the top (got '$($q2.Edge)')"
+      if ($q2) {
+        Write-Host ("pill now at {0},{1} {2}x{3} (screen px)" -f $q2.X, $q2.Y, $q2.W, $q2.H)
+        Check ($q2.W -gt $q2.H -and ($q2.Y - $wa.Top) -lt 40) "drag: docked at the top it lies flat against the top edge ($($q2.W)x$($q2.H), $($q2.Y - $wa.Top) px in)"
+        Start-Sleep -Milliseconds 400
+        $s2 = Shot "win-drag-2-top"
+        $gone = PixDiff $s1 $s2 (Box $q1); $there = PixDiff $s1 $s2 (Box $q2)
+        Write-Host ("screen: right spot changed {0:P1}, top spot changed {1:P1}" -f $gone, $there)
+        Check ($gone -gt 0.15) "drag: the pill is gone from the right edge on screen"
+        Check ($there -gt 0.15) "drag: the pill is drawn at the top on screen"
+      }
+    }
+  }
+  $pw = Pill $p
+  Check ($pw -and [W]::IsWindowVisible($pw)) "drag: pill window still visible after the drags"
+  ClickThrough "after the drags"
+  Dump $p "after drags"
+  if ($script:target) { Stop-Process -Id $script:target.Id -Force -ErrorAction SilentlyContinue }
+  Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
 }
 
 if ($ext) { Stop-Process -Id $ext.Id -Force -ErrorAction SilentlyContinue }
+Write-Host ""
+$diag | ForEach-Object { Write-Host $_ }
 if (Test-Path $extLog) { Write-Host "--- other-process hook: $(@(Get-Content $extLog).Count) lines; first: $(@(Get-Content $extLog)[0])" }
 Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500

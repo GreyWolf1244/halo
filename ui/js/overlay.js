@@ -28,6 +28,11 @@ const S = {
   levels: [], t0: 0, timer: 0, hideTimer: 0, drag: null, orb: false,
 };
 const NBARS_H = 26, NBARS_V = 22;
+// HALO_DEBUG_KEYS=1 (CI UI tests): report where the pill is, so a test can
+// grab it and check where it docked. Work-area CSS px plus devicePixelRatio.
+let DEBUG = false;
+const dbg = (msg) => { if (DEBUG) call('debug_log', { msg }).catch(() => {}); };
+const reportPos = (why) => dbg(`pill at ${S.edge} ${Math.round(X.value)} ${Math.round(Y.value)} ${Math.round(Wd.value)} ${Math.round(Ht.value)} dpr ${devicePixelRatio} (${why})`);
 const vertical = () => S.edge === 'left' || S.edge === 'right';
 
 // ---------------------------------------------------------------- window mode
@@ -280,6 +285,7 @@ pill.addEventListener('pointerdown', (e) => {
   S.drag = { sx: p.x, sy: p.y, ox: p.x - X.value, oy: p.y - Y.value, moved: false, mode: 'slide' };
   S.lastP = null;
   call('overlay_drag', { active: true }).catch(() => {});
+  dbg(`pill drag start ${Math.round(p.x)} ${Math.round(p.y)}`);
   pill.classList.add('lifted');
   Sc.set(1.04, { stiffness: 500, damping: 24 });
 });
@@ -310,6 +316,7 @@ function dragMove(p) {
 
 function enterOrb() {
   S.drag.mode = 'orb';
+  dbg('pill drag orb');
   inner.classList.add('fade');
   setTimeout(() => { if (S.drag?.mode === 'orb') pill.classList.add('orbmode'); }, motion.reduced ? 0 : 110);
   bubble.classList.remove('on');
@@ -340,6 +347,8 @@ function endDrag(p) {
   pill.classList.remove('lifted');
   Sc.set(1, { stiffness: 420, damping: 22 });
   call('overlay_drag', { active: false }).catch(() => {});
+  dbg(`pill drag end ${Math.round(p.x)} ${Math.round(p.y)} moved ${d.moved} mode ${d.mode}`);
+  setTimeout(() => { if (!S.drag) reportPos('docked'); }, motion.reduced ? 400 : 1400);
   if (!d.moved) { call('dictate_toggle').catch(() => {}); return; }
   if (d.mode === 'orb') {
     const cx = p.x, cy = p.y;
@@ -394,6 +403,8 @@ async function boot() {
   setMode(await call('overlay_info').catch(() => null));
   const s = await call('settings_get');
   applySettings(s, false);
+  DEBUG = !!(await call('app_info').catch(() => null))?.debug_keys;
+  setTimeout(() => reportPos('boot'), 600);
   if (!isTauri) demoSetup();
 }
 

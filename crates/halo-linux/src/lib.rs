@@ -106,6 +106,9 @@ mod imp {
         }
     }
     pub fn set_suppress(_on: bool) {}
+    pub fn is_capturing() -> bool {
+        session() == SessionKind::X11 && x11::is_capturing()
+    }
 
     /// Window focus helpers for X11 (and XWayland) windows; see x11.rs.
     pub fn make_unfocusable(xid: u32) -> Result<(), String> {

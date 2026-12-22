@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { diffWords, diffSummary, computeStats, nearestEdge, pillRect, edgePos, fmtMinutes, fmtMs, weekday, wordCount } from '../ui/js/logic.js';
 import { springCurve } from '../ui/js/motion.js';
+import { codeToVk, createKeyRecorder, attachKeyRecorder, MOD_CTRL, MOD_ALT } from '../ui/js/keyrec.js';
 
 let n = 0;
 const t = (name, fn) => { fn(); n++; console.log('ok -', name); };
@@ -70,6 +71,100 @@ t('no on-handler swallows keystrokes (v0.1.2 onboarding name field bug)', () => 
   // And the pattern itself is caught.
   assert.ok(re.test("$('#oname', p).onkeydown = (e) => e.key === 'Enter' && go();"));
   assert.ok(!re.test("name.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });"));
+});
+
+// v0.1.4: "Change" only recorded the new key while Halo's window was NOT
+// focused (Windows). The page now records keys itself too (keyrec.js).
+const ev = (type, code, o = {}) => { const e = { type, code, repeat: false, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, prevented: false, stopped: false, ...o }; e.preventDefault = () => { e.prevented = true; }; e.stopPropagation = () => { e.stopped = true; }; return e; };
+const recorder = () => { const out = []; const r = createKeyRecorder({ record: (vk, mods) => out.push(['rec', vk, mods]), cancel: () => out.push(['cancel']) }); return { r, out }; };
+
+t('key recording: codes map to the backend\'s virtual keys', () => {
+  assert.equal(codeToVk('AltLeft'), 0xa4);
+  assert.equal(codeToVk('AltRight'), 0xa5);
+  assert.equal(codeToVk('ControlRight'), 0xa3);
+  assert.equal(codeToVk('F1'), 0x70);
+  assert.equal(codeToVk('F8'), 0x77);
+  assert.equal(codeToVk('F24'), 0x87);
+  assert.equal(codeToVk('F25'), 0);
+  assert.equal(codeToVk('KeyQ'), 0x51);
+  assert.equal(codeToVk('Digit7'), 0x37);
+  assert.equal(codeToVk('Numpad3'), 0x63);
+  assert.equal(codeToVk('CapsLock'), 0x14);
+  assert.equal(codeToVk('Backquote'), 0xc0);
+  assert.equal(codeToVk('Unidentified'), 0);
+});
+
+t('key recording: a plain key, swallowed, once', () => {
+  const { r, out } = recorder();
+  const d = ev('keydown', 'F8');
+  assert.equal(r.onKey(d), true);
+  assert.ok(d.prevented && d.stopped, 'the key must not reach the page or WebView2');
+  assert.deepEqual(out, [['rec', 0x77, 0]]);
+  assert.equal(r.active, false);
+  assert.equal(r.onKey(ev('keydown', 'F9')), false, 'done after one key');
+  assert.deepEqual(out, [['rec', 0x77, 0]]);
+});
+
+t('key recording: Left Alt alone (recorded on release, Alt swallowed both ways)', () => {
+  const { r, out } = recorder();
+  const d = ev('keydown', 'AltLeft', { altKey: true });
+  assert.equal(r.onKey(d), true); assert.ok(d.prevented);
+  assert.deepEqual(out, []);
+  assert.equal(r.onKey(ev('keydown', 'AltLeft', { altKey: true, repeat: true })), true);
+  const u = ev('keyup', 'AltLeft');
+  assert.equal(r.onKey(u), true); assert.ok(u.prevented, 'Alt up swallowed: no menu');
+  assert.deepEqual(out, [['rec', 0xa4, 0]]);
+});
+
+t('key recording: AltGr (Ctrl + Right Alt) records Right Alt; combos keep their modifiers', () => {
+  let { r, out } = recorder();
+  r.onKey(ev('keydown', 'ControlLeft', { ctrlKey: true }));
+  r.onKey(ev('keydown', 'AltRight', { ctrlKey: true, altKey: true }));
+  r.onKey(ev('keyup', 'AltRight', { ctrlKey: true }));
+  assert.deepEqual(out, [['rec', 0xa5, 0]]);
+  ({ r, out } = recorder());
+  r.onKey(ev('keydown', 'ControlLeft', { ctrlKey: true }));
+  r.onKey(ev('keydown', 'Space', { ctrlKey: true }));
+  assert.deepEqual(out, [['rec', 0x20, MOD_CTRL]]);
+  ({ r, out } = recorder());
+  r.onKey(ev('keydown', 'AltLeft', { altKey: true }));
+  r.onKey(ev('keydown', 'KeyD', { altKey: true }));
+  assert.deepEqual(out, [['rec', 0x44, MOD_ALT]]);
+});
+
+t('key recording: Esc cancels and is not recorded; unknown keys are ignored', () => {
+  let { r, out } = recorder();
+  assert.equal(r.onKey(ev('keydown', 'Escape')), true);
+  assert.deepEqual(out, [['cancel']]);
+  assert.equal(r.active, false);
+  ({ r, out } = recorder());
+  assert.equal(r.onKey(ev('keydown', 'Unidentified')), true);
+  assert.equal(r.active, true);
+  r.stop();
+  assert.equal(r.onKey(ev('keydown', 'F8')), false, 'stopped when the backend recorded the key itself');
+  assert.deepEqual(out, []);
+});
+
+t('key recording: wired to the window in the capture phase, key-ups after it swallowed', () => {
+  const L = { keydown: [], keyup: [] };
+  const win = { addEventListener: (t, h, cap) => { assert.equal(cap, true); L[t].push(h); }, removeEventListener: (t, h) => { L[t] = L[t].filter((x) => x !== h); } };
+  const out = [];
+  const rec = attachKeyRecorder(win, { record: (vk, m) => out.push([vk, m]), cancel: () => {} });
+  const d = ev('keydown', 'F9'); L.keydown.forEach((h) => h(d));
+  assert.deepEqual(out, [[0x78, 0]]);
+  const u = ev('keyup', 'F9'); L.keyup.forEach((h) => h(u));
+  assert.ok(u.prevented, 'the recorded key\'s release is swallowed too');
+  rec.detach();
+  assert.equal(L.keydown.length + L.keyup.length, 0);
+});
+
+t('settings + onboarding record keys through keyrec (not only the backend)', () => {
+  for (const f of ['../ui/js/pages/settings.js', '../ui/js/pages/onboarding.js']) {
+    const src = readFileSync(new URL(f, import.meta.url), 'utf8');
+    assert.ok(/startRecording\(ctx\.call/.test(src), `${f} starts recording through keyrec`);
+    assert.ok(/stopRecording\(/.test(src), `${f} stops recording`);
+    assert.ok(!/hotkey_capture', \{ on: true \}/.test(src), `${f} must not call hotkey_capture directly`);
+  }
 });
 
 console.log(`\n${n} UI test groups passed`);

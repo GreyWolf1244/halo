@@ -96,7 +96,13 @@ pub fn on_hotkey(app: &AppHandle, ev: HotkeyEvent) {
             let label = platform::hotkey_label_override().unwrap_or_else(|| st.settings.lock().unwrap().hotkey_label());
             emit(app, "halo://hotkey", json!({ "vk": 0, "mods": 0, "label": label }));
         }
+        HotkeyEvent::CaptureCancelled => {
+            let label = st.settings.lock().unwrap().hotkey_label();
+            emit(app, "halo://hotkey", json!({ "vk": 0, "mods": 0, "label": label, "cancelled": true }));
+        }
         HotkeyEvent::Cancel => cancel(app),
+        // Recording a new key: nothing dictates until it's done.
+        HotkeyEvent::Down | HotkeyEvent::Up if platform::is_capturing() => {}
         HotkeyEvent::Down => {
             emit(app, "halo://key", json!({ "down": true }));
             let (mode, paused) = {

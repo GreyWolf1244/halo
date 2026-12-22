@@ -245,7 +245,18 @@ pub fn start_hit_test(app: AppHandle) {
             }
             let ignore = !want_mouse;
             if o.ignoring.swap(ignore, Ordering::SeqCst) != ignore {
+                #[cfg(target_os = "windows")]
+                set_click_through(&w, ignore);
+                #[cfg(not(target_os = "windows"))]
                 let _ = w.set_ignore_cursor_events(ignore);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                // About once a second, make sure it is still up.
+                static TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if TICK.fetch_add(1, Ordering::Relaxed) % 33 == 0 {
+                    keep_shown(&w);
+                }
             }
         })
         .ok();
@@ -430,6 +441,14 @@ mod linux {
     }
 }
 
+/// Windows: show without activating (the main window keeps the keyboard).
+///
+/// tao never learns about this show, so tao must not touch the window's
+/// styles afterwards: any tao style change re-applies its own idea of the
+/// window ("hidden") and calls ShowWindow(SW_HIDE). Through v0.1.3 the
+/// click-through toggle went through tao (set_ignore_cursor_events), so the
+/// first time the cursor passed over the pill it vanished for good. Click-
+/// through is now toggled here directly (`set_click_through`).
 #[cfg(target_os = "windows")]
 pub fn show(w: &WebviewWindow) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE};
@@ -438,6 +457,39 @@ pub fn show(w: &WebviewWindow) {
         unsafe {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Windows: click-through on or off. The window stays WS_EX_LAYERED the whole
+/// time (as tao made it at start, which is how it is known to draw) and only
+/// WS_EX_TRANSPARENT comes and goes: layered + transparent passes the mouse
+/// to whatever is underneath.
+#[cfg(target_os = "windows")]
+fn set_click_through(w: &WebviewWindow, on: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    if let Ok(h) = w.hwnd() {
+        let hwnd = h.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let new = if on { ex | WS_EX_TRANSPARENT | WS_EX_LAYERED } else { (ex | WS_EX_LAYERED) & !WS_EX_TRANSPARENT };
+            if new != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new as isize);
+            }
+        }
+    }
+}
+
+/// Windows: if anything ever hides the pill window, show it again (checked
+/// about once a second by the hit-test thread).
+#[cfg(target_os = "windows")]
+fn keep_shown(w: &WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    if let Ok(h) = w.hwnd() {
+        let hwnd = h.0 as windows_sys::Win32::Foundation::HWND;
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            eprintln!("[halo] pill: window was hidden; showing it again");
+            show(w);
         }
     }
 }

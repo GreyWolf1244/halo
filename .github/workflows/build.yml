@@ -109,6 +109,17 @@ jobs:
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
 
+      - name: Windows UI test on the runner's desktop - the pill shows (idle, after a hover, after the hotkey) and Settings > Change records keys with Halo's window in front or not
+        shell: pwsh
+        run: .\scripts\win-ui-test.ps1 -Exe src-tauri\target\release\halo.exe -Out screens
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: halo-windows-screens
+          path: screens/
+          if-no-files-found: ignore
+
       - name: Keep the installers as a build artifact too
         uses: actions/upload-artifact@v4
         with:
@@ -167,6 +178,9 @@ jobs:
         run: |
           sudo apt-get install -y xterm x11-utils at-spi2-core python3-gi gir1.2-atspi-2.0 python3-xlib xfonts-base
           scripts/linux-type-test.sh dist/*.AppImage screens "on-plain on-startup off-plain"
+
+      - name: Key recording on XFCE's window manager (xfwm4) - Settings > Change records keys with Halo's window in front or not, Esc cancels
+        run: scripts/linux-keyrec-test.sh dist/*.AppImage screens
 
       - name: Smoke test on Wayland (headless sway, layer-shell pill)
         continue-on-error: true

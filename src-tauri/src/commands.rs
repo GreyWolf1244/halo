@@ -116,6 +116,21 @@ pub fn hotkey_capture(on: bool) {
     crate::platform::set_capture(on);
 }
 
+/// The Settings page saw the key itself (keydown in Halo's own window) while
+/// recording. Used only if the system-wide listener hasn't already taken a key
+/// (it swallows what it records, so normally the page never sees it). Returns
+/// whether this key was taken.
+#[tauri::command(rename_all = "snake_case")]
+pub fn hotkey_record(app: AppHandle, vk: u32, mods: u8) -> bool {
+    if vk == 0 || !crate::platform::is_capturing() {
+        return false;
+    }
+    eprintln!("[halo] key recorded by the page: vk={vk:#04x} mods={mods}");
+    crate::platform::set_capture(false);
+    crate::pipeline::on_hotkey(&app, crate::platform::HotkeyEvent::Captured { vk, mods });
+    true
+}
+
 /// Linux/Wayland: open the desktop's shortcut dialog for Halo.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn hotkey_configure() -> R<()> {

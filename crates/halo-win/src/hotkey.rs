@@ -31,6 +31,8 @@ static CAPTURE: AtomicBool = AtomicBool::new(false);
 /// Modifier pressed while capturing; captured alone if released with nothing else pressed.
 static CAPTURE_PENDING: AtomicU32 = AtomicU32::new(0);
 static CAPTURE_SWALLOW_UP: AtomicU32 = AtomicU32::new(0);
+/// HALO_DEBUG_KEYS=1: log what the hook sees (stderr; the CI UI test reads it).
+static DEBUG: AtomicBool = AtomicBool::new(false);
 
 const VK_ESCAPE: u32 = 0x1B;
 
@@ -49,9 +51,21 @@ pub fn set_suppress(on: bool) {
 }
 
 /// Next key pressed is reported as `Captured` (and swallowed) instead of acting as the hotkey.
+///
+/// The hook sees every key whichever window is in front, Halo's own included,
+/// so recording works with the Settings page focused (the page also listens
+/// for keys itself as a fallback; see ui/js/keyrec.js). Esc cancels.
 pub fn set_capture(on: bool) {
     CAPTURE_PENDING.store(0, Ordering::SeqCst);
     CAPTURE.store(on, Ordering::SeqCst);
+    if DEBUG.load(Ordering::Relaxed) {
+        eprintln!("[halo] hook: recording {}", if on { "on" } else { "off" });
+    }
+}
+
+/// Still waiting for a key in "press a key" mode.
+pub fn is_capturing() -> bool {
+    CAPTURE.load(Ordering::SeqCst)
 }
 
 fn mod_bit(vk: u32) -> u8 {
@@ -78,7 +92,11 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             let vk = kb.vkCode;
-            if handle(vk, down, up) {
+            let swallow = handle(vk, down, up);
+            if DEBUG.load(Ordering::Relaxed) {
+                eprintln!("[halo] hook: vk={vk:#04x} msg={msg:#06x} flags={:#04x} capture={} swallow={swallow}", kb.flags.0, CAPTURE.load(Ordering::SeqCst));
+            }
+            if swallow {
                 return LRESULT(1);
             }
         }
@@ -100,11 +118,20 @@ fn handle(vk: u32, down: bool, up: bool) -> bool {
     }
 
     if CAPTURE.load(Ordering::SeqCst) {
+        // While recording nothing acts as the dictation key, and every key
+        // press is swallowed so it reaches no app (Alt can't open a menu).
+        if down && vk == VK_ESCAPE {
+            CAPTURE.store(false, Ordering::SeqCst);
+            CAPTURE_PENDING.store(0, Ordering::SeqCst);
+            CAPTURE_SWALLOW_UP.store(vk, Ordering::SeqCst);
+            emit(HotkeyEvent::CaptureCancelled);
+            return true;
+        }
         if down {
             if is_modifier(vk) {
-                if CAPTURE_PENDING.load(Ordering::SeqCst) == 0 {
-                    CAPTURE_PENDING.store(vk, Ordering::SeqCst);
-                }
+                // The latest modifier wins: AltGr sends a fake Left Ctrl
+                // first, then Right Alt, and Right Alt is the key meant.
+                CAPTURE_PENDING.store(vk, Ordering::SeqCst);
             } else {
                 CAPTURE.store(false, Ordering::SeqCst);
                 CAPTURE_SWALLOW_UP.store(vk, Ordering::SeqCst);
@@ -113,15 +140,18 @@ fn handle(vk: u32, down: bool, up: bool) -> bool {
             return true;
         }
         if up {
+            // A modifier let go with no other key pressed: that modifier alone
+            // is the new key (the last one pressed, see above).
             let pending = CAPTURE_PENDING.load(Ordering::SeqCst);
-            if pending == vk {
+            if pending != 0 && is_modifier(vk) {
                 CAPTURE.store(false, Ordering::SeqCst);
                 CAPTURE_PENDING.store(0, Ordering::SeqCst);
-                emit(HotkeyEvent::Captured { vk, mods: 0 });
+                emit(HotkeyEvent::Captured { vk: pending, mods: 0 });
                 return true;
             }
             return false;
         }
+        return false;
     }
     if up && CAPTURE_SWALLOW_UP.load(Ordering::SeqCst) == vk {
         CAPTURE_SWALLOW_UP.store(0, Ordering::SeqCst);
@@ -160,6 +190,7 @@ pub fn start_hook(cb: Callback) -> Result<(), String> {
     if CALLBACK.set(cb).is_err() {
         return Err("Hook already started".into());
     }
+    DEBUG.store(std::env::var_os("HALO_DEBUG_KEYS").is_some(), Ordering::SeqCst);
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
     std::thread::Builder::new()
         .name("halo-hotkey".into())
@@ -194,8 +225,22 @@ pub fn start_hook(cb: Callback) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    // The hook's state is global, so the tests run one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn reset() {
+        set_capture(false);
+        CAPTURE_SWALLOW_UP.store(0, Ordering::SeqCst);
+        HELD.store(0, Ordering::SeqCst);
+        IS_DOWN.store(false, Ordering::SeqCst);
+        ACTIVE.store(false, Ordering::SeqCst);
+        SUPPRESS.store(true, Ordering::SeqCst);
+    }
+
     #[test]
     fn hold_and_release_right_alt() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
         set_hotkey(0xA5, 0);
         assert!(handle(0xA5, true, false));
         assert!(IS_DOWN.load(Ordering::SeqCst));
@@ -203,5 +248,64 @@ mod tests {
         assert!(handle(0xA5, false, true));
         assert!(!IS_DOWN.load(Ordering::SeqCst));
         assert!(!handle(0x41, true, false));
+    }
+
+    // Recording ("press a key"): the key is swallowed, never starts dictation,
+    // and is reported the same whatever window is in front (the hook has no
+    // notion of the foreground window at all).
+    #[test]
+    fn capture_function_key_swallows_and_never_dictates() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        set_hotkey(0x77, 0); // F8 is the current key
+        set_capture(true);
+        assert!(is_capturing());
+        // Pressing the current key while recording records it again, no dictation.
+        assert!(handle(0x77, true, false));
+        assert!(!is_capturing());
+        assert!(!IS_DOWN.load(Ordering::SeqCst));
+        assert!(handle(0x77, false, true)); // its key-up is swallowed too
+        assert!(!IS_DOWN.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn capture_left_alt_alone_and_altgr() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        set_hotkey(0xA5, 0);
+        set_capture(true);
+        assert!(handle(0xA4, true, false)); // Left Alt down: swallowed (no menu)
+        assert!(is_capturing());
+        assert!(handle(0xA4, false, true)); // up: recorded
+        assert!(!is_capturing());
+        // AltGr = fake Left Ctrl + Right Alt.
+        set_capture(true);
+        assert!(handle(0xA2, true, false));
+        assert!(handle(0xA5, true, false));
+        assert!(handle(0xA5, false, true));
+        assert!(!is_capturing());
+        assert!(!IS_DOWN.load(Ordering::SeqCst), "Right Alt must not start dictation while recording");
+    }
+
+    #[test]
+    fn capture_combo_and_escape_cancels() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        set_hotkey(0xA5, 0);
+        set_capture(true);
+        assert!(handle(0x1B, true, false)); // Esc: cancel
+        assert!(!is_capturing());
+        assert!(handle(0x1B, false, true)); // and its key-up is swallowed
+        // Hotkey unchanged and still works.
+        assert!(handle(0xA5, true, false));
+        assert!(IS_DOWN.load(Ordering::SeqCst));
+        assert!(handle(0xA5, false, true));
+        // Ctrl+F9
+        set_capture(true);
+        assert!(handle(0xA2, true, false));
+        assert!(handle(0x78, true, false));
+        assert!(!is_capturing());
+        assert!(handle(0x78, false, true));
+        assert!(!handle(0xA2, false, true)); // Ctrl's up goes through
     }
 }

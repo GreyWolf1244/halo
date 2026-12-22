@@ -1,10 +1,10 @@
 //! One surface over the OS layers: `halo-win` on Windows, `halo-linux` on Linux.
 
 #[cfg(not(target_os = "linux"))]
-pub use halo_win::{copy_text, focus_info, paste_text, set_active, set_capture, set_hotkey, start_hook, type_text, wait_modifiers_released};
+pub use halo_win::{copy_text, focus_info, is_capturing, paste_text, set_active, set_capture, set_hotkey, start_hook, type_text, wait_modifiers_released};
 
 #[cfg(target_os = "linux")]
-pub use halo_linux::{copy_text, focus_info, paste_text, set_active, set_capture, set_hotkey, start_hook, type_text, wait_modifiers_released};
+pub use halo_linux::{copy_text, focus_info, is_capturing, paste_text, set_active, set_capture, set_hotkey, start_hook, type_text, wait_modifiers_released};
 
 pub use halo_win::HotkeyEvent;
 

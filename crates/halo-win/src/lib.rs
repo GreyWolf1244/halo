@@ -23,6 +23,8 @@ pub enum HotkeyEvent {
     Cancel,
     /// A new hotkey was captured in "press a key" mode.
     Captured { vk: u32, mods: u8 },
+    /// Esc while recording a new hotkey: recording stopped, key unchanged.
+    CaptureCancelled,
     /// The desktop changed the shortcut itself (Linux portal); re-read its label.
     Relabel,
 }
@@ -36,7 +38,7 @@ pub const MOD_WIN: u8 = 8;
 pub const INJECT_MAGIC: usize = 0x4841_4C4F; // "HALO"
 
 #[cfg(windows)]
-pub use hotkey::{set_active, set_capture, set_hotkey, set_suppress, start_hook};
+pub use hotkey::{is_capturing, set_active, set_capture, set_hotkey, set_suppress, start_hook};
 #[cfg(windows)]
 pub use focus::{focus_info, foreground_window};
 #[cfg(windows)]
@@ -51,6 +53,9 @@ mod stubs {
     pub fn set_hotkey(_vk: u32, _mods: u8) {}
     pub fn set_active(_on: bool) {}
     pub fn set_capture(_on: bool) {}
+    pub fn is_capturing() -> bool {
+        false
+    }
     pub fn set_suppress(_on: bool) {}
     pub fn focus_info() -> FocusInfo {
         FocusInfo::default()

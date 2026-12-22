@@ -166,7 +166,21 @@ const HANDLERS = {
   app_info: () => ({ version: '0.1.0', platform: 'windows', hotkey: 'Right Alt', hook_error: null, data_dir: 'C:\\Users\\Daniel\\AppData\\Roaming\\app.halo.dictation', models_dir: 'C:\\Users\\Daniel\\AppData\\Roaming\\app.halo.dictation\\models', compute: 'CPU', threads: 8 }),
   settings_get: () => ({ ...db.settings }),
   settings_set: ({ patch }) => { Object.assign(db.settings, patch); emit('halo://settings', { ...db.settings }); return { ...db.settings }; },
-  hotkey_capture: ({ on }) => { if (on) setTimeout(() => { db.settings.hotkey_label = 'F8'; emit('halo://hotkey', { vk: 0x77, mods: 0, label: 'F8' }); }, 1400); },
+  // Like the real backend: recording ends with the first key (here F8 after
+  // 1.4 s, as if pressed in another app) unless the page records one first.
+  hotkey_capture: ({ on }) => {
+    clearTimeout(db.capT); db.capturing = !!on;
+    if (on) db.capT = setTimeout(() => { if (!db.capturing) return; db.capturing = false; db.settings.hotkey_label = 'F8'; emit('halo://hotkey', { vk: 0x77, mods: 0, label: 'F8' }); }, 1400);
+  },
+  hotkey_record: ({ vk, mods }) => {
+    if (!db.capturing || !vk) return false;
+    db.capturing = false; clearTimeout(db.capT);
+    const names = { 0xa4: 'Left Alt', 0xa5: 'Right Alt', 0xa2: 'Left Ctrl', 0xa3: 'Right Ctrl', 0x14: 'Caps Lock' };
+    const name = names[vk] || (vk >= 0x70 && vk <= 0x87 ? `F${vk - 0x6f}` : String.fromCharCode(vk));
+    const label = [mods & 1 ? 'Ctrl' : '', mods & 4 ? 'Alt' : '', mods & 2 ? 'Shift' : '', mods & 8 ? 'Win' : '', name].filter(Boolean).join(' + ');
+    db.settings.hotkey_label = label; emit('halo://hotkey', { vk, mods, label });
+    return true;
+  },
   pause_toggle: () => (db.settings.paused = !db.settings.paused),
   dictate_toggle: () => {},
   home_data: () => {

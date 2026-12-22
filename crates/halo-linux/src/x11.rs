@@ -33,6 +33,9 @@ pub fn set_active(on: bool) {
 pub fn set_capture(on: bool) {
     CAPTURE.store(on, Ordering::SeqCst);
 }
+pub fn is_capturing() -> bool {
+    CAPTURE.load(Ordering::SeqCst)
+}
 pub fn grab_error() -> Option<String> {
     GRAB_ERROR.lock().unwrap().clone()
 }
@@ -194,7 +197,14 @@ fn run(conn: RustConnection, root: Window, cb: Callback, ready: std::sync::mpsc:
                 Event::KeyPress(e) => {
                     let kc = e.detail;
                     if kb_grabbed {
-                        if MODIFIER_KEYCODES.contains(&kc) {
+                        if kc == ESC_KEYCODE {
+                            // Esc cancels recording; the key stays as it was.
+                            let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+                            let _ = conn.flush();
+                            kb_grabbed = false;
+                            CAPTURE.store(false, Ordering::SeqCst);
+                            cb(HotkeyEvent::CaptureCancelled);
+                        } else if MODIFIER_KEYCODES.contains(&kc) {
                             capture_pending.get_or_insert(kc);
                         } else if let Some(vk) = keymap::vk_from_x_keycode(kc) {
                             finish_capture(&conn, &mut kb_grabbed, &cb, vk, mods_from_state(e.state));
@@ -205,7 +215,10 @@ fn run(conn: RustConnection, root: Window, cb: Callback, ready: std::sync::mpsc:
                         cb(HotkeyEvent::Cancel);
                         continue;
                     }
-                    if Some(kc) == grabbed.map(|g| g.0) && !is_down {
+                    // Recording a new key but the keyboard grab hasn't
+                    // succeeded yet (the page records it instead): the old key
+                    // must not start dictation meanwhile.
+                    if Some(kc) == grabbed.map(|g| g.0) && !is_down && !CAPTURE.load(Ordering::SeqCst) {
                         is_down = true;
                         cb(HotkeyEvent::Down);
                     }

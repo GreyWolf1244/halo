@@ -1,4 +1,5 @@
 import { esc, seg, wireSegs, layoutSegs, tog, icon, confirmSheet, $, $$ } from '../ui.js';
+import { startRecording, stopRecording } from '../keyrec.js';
 
 let ctxRef, elRef, testing = false;
 const ACCENTS = [['aurora', 'linear-gradient(135deg,#5ff5dc,#9b7bff)'], ['ocean', 'linear-gradient(135deg,#6fd6ff,#6f7dff)'], ['ember', 'linear-gradient(135deg,#ffcf6b,#ff6f91)'], ['mono', 'linear-gradient(135deg,#e9ebf8,#9aa1c4)']];
@@ -78,8 +79,9 @@ export async function render(el, ctx) {
 
   $('#hkc', el)?.addEventListener('click', async () => {
     if (portal) { try { await ctx.call('hotkey_configure'); } catch (e) { ctx.toast(String(e)); } return; }
-    $('#hk', el).textContent = 'Press a key…'; $('#hk', el).classList.add('capturing');
-    await ctx.call('hotkey_capture', { on: true });
+    // Recorded system-wide by the backend whichever window is in front, and
+    // by this page too while Halo's window has the keys (keyrec.js). Esc cancels.
+    await startRecording(ctx.call, $('#hk', el));
   });
   $('#allow', el)?.addEventListener('click', async () => { try { await ctx.call('input_permission_request'); ctx.toast('Halo can type for you now'); } catch (e) { ctx.toast(String(e)); } render(el, ctx); });
   $('#mic', el).addEventListener('change', async (e) => { await ctx.setSettings({ mic: e.target.value || null }); if (testing) { await ctx.call('mic_test_stop'); await ctx.call('mic_test_start', { device: e.target.value || null }); } });
@@ -115,6 +117,11 @@ export async function render(el, ctx) {
 export function onEvent(name, p) {
   if (!elRef?.isConnected) return;
   if (name === 'level') { const l = $('#lvl', elRef); if (l) l.style.width = `${Math.round(Math.min(1, p) * 100)}%`; }
-  if (name === 'hotkey') { const k = $('#hk', elRef); if (k) { k.textContent = p.label; k.classList.remove('capturing'); k.classList.add('pressed'); setTimeout(() => k.classList.remove('pressed'), 300); } ctxRef.toast(`Hotkey set to ${p.label}`); }
+  if (name === 'hotkey') {
+    stopRecording();
+    const k = $('#hk', elRef);
+    if (k) { k.textContent = p.label; k.classList.remove('capturing'); if (!p.cancelled) { k.classList.add('pressed'); setTimeout(() => k.classList.remove('pressed'), 300); } }
+    if (!p.cancelled) ctxRef.toast(`Hotkey set to ${p.label}`);
+  }
 }
-export function destroy() { if (testing) ctxRef?.call('mic_test_stop'); testing = false; elRef = null; }
+export function destroy() { if (testing) ctxRef?.call('mic_test_stop'); testing = false; stopRecording(ctxRef?.call); elRef = null; }

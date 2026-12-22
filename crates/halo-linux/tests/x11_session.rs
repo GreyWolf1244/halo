@@ -72,6 +72,15 @@ fn x11_everything() {
     conn.xtest_fake_input(KEY_RELEASE_EVENT, 75, x11rb::CURRENT_TIME, root, 0, 0, 0).unwrap();
     conn.flush().unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), HotkeyEvent::Captured { vk: 0x78, mods: 0 });
+    assert!(!halo_linux::is_capturing());
+    // Esc while recording cancels it (and isn't recorded as the key).
+    halo_linux::set_capture(true);
+    std::thread::sleep(Duration::from_millis(100));
+    conn.xtest_fake_input(KEY_PRESS_EVENT, 9, x11rb::CURRENT_TIME, root, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(KEY_RELEASE_EVENT, 9, x11rb::CURRENT_TIME, root, 0, 0, 0).unwrap();
+    conn.flush().unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), HotkeyEvent::CaptureCancelled);
+    assert!(!halo_linux::is_capturing());
 
     // ---- typing into a focused window
     let win = conn.generate_id().unwrap();

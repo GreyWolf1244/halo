@@ -4,6 +4,7 @@
 import { esc, $ } from '../ui.js';
 import { fmtBytes, fmtMs } from '../logic.js';
 import { mountEnroll } from './enroll.js';
+import { startRecording, stopRecording } from '../keyrec.js';
 
 const STEPS = ['welcome', 'mic', 'hotkey', 'voice', 'models', 'first'];
 
@@ -22,7 +23,7 @@ export function start(ctx, onFinish) {
   listen('halo://level', (v) => { const m = $('#olvl', root); if (m) m.style.width = `${Math.round(Math.min(1, v) * 100)}%`; });
   listen('halo://model-progress', (p) => { st.progress[p.id] = p; if (STEPS[st.i] === 'models') drawModels(); });
   listen('halo://models-changed', async () => { st.models = await ctx.call('models_status'); if (STEPS[st.i] === 'models') drawModels(); });
-  listen('halo://hotkey', (h) => { ctx.settings.hotkey_label = h.label; if (STEPS[st.i] === 'hotkey') show(st.i, true); });
+  listen('halo://hotkey', (h) => { stopRecording(); ctx.settings.hotkey_label = h.label; if (STEPS[st.i] === 'hotkey') show(st.i, true); });
   listen('halo://key', (k) => {
     const key = $('#okey', root); if (key) key.classList.toggle('pressed', !!k.down);
     const ok = $('#okeyok', root); if (ok && k.down) ok.textContent = 'Got it. That’s your key.';
@@ -39,6 +40,7 @@ export function start(ctx, onFinish) {
     const forward = i >= st.i;
     if (STEPS[st.i] === 'mic' && st.testing) { ctx.call('mic_test_stop'); st.testing = false; }
     if (STEPS[st.i] === 'voice' && st.enroll) { st.enroll.cleanup(); st.enroll = null; }
+    if (STEPS[st.i] === 'hotkey' && i !== st.i) stopRecording(ctx.call);
     st.i = i; bar();
     const old = $('.onb-page', stage);
     if (old && !same) { old.classList.add(forward ? 'leave-l' : 'leave-r'); old.style.animation = `${forward ? 'slide-out-l' : 'slide-out-r'} 200ms var(--ease-out) both`; setTimeout(() => old.remove(), 200); } else old?.remove();
@@ -107,7 +109,7 @@ export function start(ctx, onFinish) {
         <div style="margin-top:30px"><span class="key" id="okey" style="height:64px;font-size:22px;padding:0 26px">${esc(ctx.settings.hotkey_label || 'Right Alt')}</span></div>
         <div class="k mt22" id="okeyok">Try pressing it now.</div>
         <div class="onb-actions"><button class="btn ghost" id="b">Back</button><button class="btn ghost" id="c">Use a different key</button><button class="btn" id="n">Next</button></div>`;
-      $('#c', p).onclick = async () => { $('#okey', p).textContent = 'Press a key…'; $('#okey', p).classList.add('capturing'); await ctx.call('hotkey_capture', { on: true }); };
+      $('#c', p).onclick = () => startRecording(ctx.call, $('#okey', p));
       $('#b', p).onclick = back; $('#n', p).onclick = next;
     },
     async voice(p) {

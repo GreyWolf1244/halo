@@ -251,6 +251,7 @@ pub fn run() {
             commands::settings_get,
             commands::settings_set,
             commands::hotkey_capture,
+            commands::hotkey_record,
             commands::pause_toggle,
             commands::hotkey_configure,
             commands::input_permission_request,

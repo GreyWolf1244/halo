@@ -503,17 +503,21 @@ $clickLog = Join-Path (Resolve-Path $Out) "click-target.log"
 $clickPs = Join-Path (Resolve-Path $Out) "click-target.ps1"
 @'
 param($LogPath)
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$f = New-Object System.Windows.Forms.Form
-$f.Text = "Halo click target"
-$f.StartPosition = "Manual"
-$f.Location = New-Object System.Drawing.Point(200, 150)
-$f.Size = New-Object System.Drawing.Size(420, 260)
-$f.BackColor = [System.Drawing.Color]::FromArgb(40, 120, 200)
-$f.Add_MouseDown({ param($s, $e) Add-Content -Path $LogPath -Value ("click {0} {1}" -f $e.X, $e.Y) })
-$f.Add_Shown({ Add-Content -Path $LogPath -Value "shown" })
-[System.Windows.Forms.Application]::Run($f)
+[System.IO.File]::AppendAllText($LogPath, "started`r`n")
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @"
+using System; using System.IO; using System.Drawing; using System.Windows.Forms;
+public class ClickForm : Form {
+  string path;
+  public ClickForm(string p) {
+    path = p; Text = "Halo click target"; StartPosition = FormStartPosition.Manual;
+    Location = new Point(200, 150); Size = new Size(420, 260); BackColor = Color.FromArgb(40, 120, 200);
+  }
+  protected override void OnShown(EventArgs e) { base.OnShown(e); File.AppendAllText(path, "shown\r\n"); }
+  protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); File.AppendAllText(path, "click " + e.X + " " + e.Y + "\r\n"); }
+  public static void Go(string p) { Application.Run(new ClickForm(p)); }
+}
+"@
+[ClickForm]::Go($LogPath)
 '@ | Set-Content -Encoding UTF8 $clickPs
 $script:target = $null
 function StartTarget() {
@@ -522,7 +526,9 @@ function StartTarget() {
   $script:target = Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", $clickPs, $clickLog -PassThru
   for ($i = 0; $i -lt 30 -and -not ((Test-Path $clickLog) -and ((Get-Content $clickLog) -contains "shown")); $i++) { Start-Sleep -Milliseconds 300 }
   Start-Sleep -Milliseconds 500
+  Write-Host ("click target: pid {0}, log: {1}" -f $script:target.Id, ((Get-Content $clickLog -ErrorAction SilentlyContinue) -join ' | '))
 }
+function ClickCount() { if (Test-Path $clickLog) { return @(Get-Content $clickLog | Where-Object { $_ -like "click*" }).Count } else { return 0 } }
 function TargetWin() { if ($script:target) { [W]::Windows([uint32]$script:target.Id) | Where-Object { [W]::Text($_) -eq "Halo click target" } | Select-Object -First 1 } }
 # Click empty overlay area over the target window: the click must reach it.
 function ClickThrough($tag) {
@@ -530,12 +536,12 @@ function ClickThrough($tag) {
   if (-not $h) { Check $false "click-through ($tag): click target window is up"; return }
   $r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null
   $x = [int](($r.L + $r.R) / 2); $y = [int](($r.T + $r.B) / 2) + 20
-  $n0 = @(Get-Content $clickLog | Where-Object { $_ -like "click*" }).Count
+  $n0 = ClickCount
   $under = [W]::Under($x, $y)
   [W]::MoveTo($x, $y) | Out-Null; Start-Sleep -Milliseconds 300
   [W]::LeftDown() | Out-Null; Start-Sleep -Milliseconds 60; [W]::LeftUp() | Out-Null
   Start-Sleep -Milliseconds 700
-  $n1 = @(Get-Content $clickLog | Where-Object { $_ -like "click*" }).Count
+  $n1 = ClickCount
   $fg = [W]::GetForegroundWindow()
   Write-Host ("click-through ({0}): at {1},{2} window under point '{3}' pid {4}; target got {5} click(s); foreground '{6}' pid {7} (target pid {8})" -f $tag, $x, $y, [W]::Text($under), [W]::Pid($under), ($n1 - $n0), [W]::Text($fg), [W]::Pid($fg), $script:target.Id)
   Check (($n1 - $n0) -eq 1) "click-through ($tag): a click on empty overlay area reaches the window behind"

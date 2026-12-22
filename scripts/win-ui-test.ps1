@@ -10,8 +10,18 @@
      on Change, then a key, with Halo's own window in front, and again with
      another window in front. settings.json must hold the new key each time.
      Esc must cancel recording without changing the key.
+  3. Dictation key (Right Alt held): with Halo's own window in front and with
+     Notepad in front, the pill must enter its listening state (with no models
+     that is the "Speech model not downloaded" error), exactly once per press.
+     Then insertion into Halo's own onboarding test box: HALO_TEST_TRANSCRIPT
+     makes dictation "hear" a fixed sentence without mic or model, and the
+     box must end up holding it. Esc while held cancels (nothing inserted).
+     Diagnostics (never fail the run): the same press with the page fallback
+     off, with and without re-hooking, and a second low-level hook in another
+     process started before Halo, to show which hooks see keys while Halo is
+     in front.
 
-  Usage: scripts/win-ui-test.ps1 -Exe path\to\halo.exe -Out screens [-Only pill|keys]
+  Usage: scripts/win-ui-test.ps1 -Exe path\to\halo.exe -Out screens [-Only pill|keys|dict]
   Exit code 0 = every check passed. Prints a diagnostic table either way.
 #>
 param(
@@ -47,7 +57,9 @@ public static class W {
   [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint type);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
   public static List<IntPtr> Windows(uint pid) {
     var list = new List<IntPtr>();
     EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid) list.Add(h); return true; }, IntPtr.Zero);
@@ -119,11 +131,14 @@ function PixDiff($a, $b, $box) {
 }
 
 $script:launches = 0
-function Launch() {
+function Launch($extra = @{}) {
   Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Milliseconds 500
+  foreach ($k in "HALO_NO_PAGE_KEYS", "HALO_NO_REHOOK", "HALO_TEST_TRANSCRIPT") { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
   $env:HALO_START_PAGE = "settings"
   $env:HALO_DEBUG_KEYS = "1"
+  foreach ($k in $extra.Keys) { Set-Item "env:$k" $extra[$k] }
+  if ($extra.Count) { Write-Host ("launch {0}: {1}" -f ($script:launches + 1), (($extra.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')) }
   $script:launches++
   $script:errlog = Join-Path (Resolve-Path $Out) "halo-stderr-$($script:launches).log"
   $p = Start-Process -FilePath $Exe -PassThru -RedirectStandardError $script:errlog
@@ -144,6 +159,47 @@ function ClickChange($p) {
   [W]::Click([int]$x, [int]($r.T + 252))
   return $true
 }
+# Halo's stderr so far (the file stays open by Halo; read it shared).
+function LogText() {
+  try {
+    $fs = [System.IO.File]::Open($script:errlog, 'Open', 'Read', 'ReadWrite')
+    $sr = New-Object System.IO.StreamReader($fs)
+    $t = $sr.ReadToEnd(); $sr.Close(); return $t
+  } catch { return "" }
+}
+function WaitLog($pattern, $ms = 8000) {
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.ElapsedMilliseconds -lt $ms) { $m = [regex]::Match((LogText), $pattern); if ($m.Success) { return $m }; Start-Sleep -Milliseconds 200 }
+  return $null
+}
+# Click Halo's own title bar so its window is really in front (no control there).
+function HaloInFront($p) {
+  $h = Main $p
+  if (-not $h) { return $false }
+  $r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null
+  [W]::Click([int](($r.L + [Math]::Min($r.R, 1000)) / 2), [int]($r.T + 16))
+  Start-Sleep -Milliseconds 600
+  return ([W]::Pid([W]::GetForegroundWindow()) -eq $p.Id)
+}
+# Hold Right Alt for $ms and return what Halo logged during the press.
+function HoldDictKey($ms = 900, $shotName = "") {
+  $before = (LogText).Length
+  [W]::Key(0xA5, $true, $true)
+  Start-Sleep -Milliseconds ([Math]::Min(500, $ms))
+  if ($shotName) { Shot $shotName | Out-Null }
+  Start-Sleep -Milliseconds ([Math]::Max(0, $ms - 500))
+  [W]::Key(0xA5, $false, $true)
+  Start-Sleep -Milliseconds 1500
+  $t = LogText
+  return $t.Substring([Math]::Min($before, $t.Length))
+}
+function Summ($t) {
+  $hook = ([regex]::Matches($t, "\[halo\] hook: vk=0xa5")).Count
+  $down = ([regex]::Matches($t, "dictation key down from (Hook|Page)\r?\n")).Count
+  $src = ([regex]::Matches($t, "dictation key down from (\w+)\r?\n") | ForEach-Object { $_.Groups[1].Value }) -join ','
+  $ign = ([regex]::Matches($t, "ignored")).Count
+  return @{ Hook = $hook; Downs = $down; Src = $src; Ignored = $ign; NoModel = ($t -match 'Speech model not downloaded'); Listening = ($t -match '"phase":"listening"') }
+}
 function OtherWindowInFront() {
   # A plain window of another process, clicked so it is really in front.
   $n = Start-Process notepad -PassThru
@@ -158,6 +214,48 @@ function OtherWindowInFront() {
   if ($h) { $r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null; [W]::Click([int](($r.L + $r.R) / 2), [int](($r.T + $r.B) / 2)) }
   Start-Sleep -Milliseconds 600
 }
+
+# Diagnostics: a second low-level keyboard hook in another process, installed
+# before any Halo starts (so it is last in the hook chain), logging every key
+# and the foreground process. It shows whether keys reach low-level hooks at
+# all while Halo's window is in front.
+$extLog = Join-Path (Resolve-Path $Out) "ext-hook.log"
+$extPs = Join-Path (Resolve-Path $Out) "ext-hook.ps1"
+@'
+param($LogPath)
+Add-Type -TypeDefinition @"
+using System; using System.IO; using System.Runtime.InteropServices;
+public static class ExtHook {
+  public delegate IntPtr Proc(int c, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, Proc p, IntPtr h, uint t);
+  [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int c, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern int GetMessage(out MSG m, IntPtr h, uint a, uint b);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string n);
+  [StructLayout(LayoutKind.Sequential)] public struct MSG { public IntPtr h; public uint m; public IntPtr w; public IntPtr l; public uint t; public int x; public int y; }
+  static Proc keep; static string path;
+  public static void Run(string p) {
+    path = p; keep = Hook;
+    IntPtr hk = SetWindowsHookEx(13, keep, GetModuleHandle(null), 0);
+    File.AppendAllText(path, "ext-hook: installed " + (hk != IntPtr.Zero) + "\r\n");
+    MSG m; while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) {}
+  }
+  static IntPtr Hook(int c, IntPtr w, IntPtr l) {
+    if (c >= 0) {
+      int vk = Marshal.ReadInt32(l); uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+      try { File.AppendAllText(path, string.Format("ext-hook: vk=0x{0:x2} msg=0x{1:x4} fg_pid={2}\r\n", vk, w.ToInt64(), pid)); } catch {}
+    }
+    return CallNextHookEx(IntPtr.Zero, c, w, l);
+  }
+}
+"@
+[ExtHook]::Run($LogPath)
+'@ | Set-Content -Encoding UTF8 $extPs
+$ext = $null
+try { $ext = Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $extPs, $extLog -PassThru -WindowStyle Hidden; Start-Sleep -Seconds 4 } catch { Write-Host "ext hook: $_" }
+function ExtSince($n) { if (Test-Path $extLog) { $l = @(Get-Content $extLog); return @($l | Select-Object -Skip $n) } else { return @() } }
+function ExtCount() { if (Test-Path $extLog) { return @(Get-Content $extLog).Count } else { return 0 } }
 
 Seed
 $p = Launch
@@ -254,11 +352,105 @@ if ($Only -ne "pill") {
   Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
 }
 
+if ($Only -ne "pill" -and $Only -ne "keys") {
+  $diag = New-Object System.Collections.ArrayList
+  # Diagnostics first (never fail): Halo in front, page fallback off.
+  foreach ($case in @(@{ name = "hook only, no re-hook"; env = @{ HALO_NO_PAGE_KEYS = "1"; HALO_NO_REHOOK = "1" } }, @{ name = "hook only, re-hook on focus"; env = @{ HALO_NO_PAGE_KEYS = "1" } })) {
+    Seed
+    $p = Launch $case.env
+    $front = HaloInFront $p
+    $e0 = ExtCount
+    $t = HoldDictKey 900
+    $s = Summ $t
+    $ex = ExtSince $e0
+    $extA5 = @($ex | Where-Object { $_ -match "vk=0xa5" }).Count
+    $extFg = (@($ex | Where-Object { $_ -match "vk=0xa5" } | ForEach-Object { if ($_ -match "fg_pid=(\d+)") { $matches[1] } }) | Select-Object -Unique) -join ','
+    $line = "DIAG  {0}: halo in front={1}; halo hook saw Right Alt {2}x; dictation downs {3} ({4}); other-process hook saw Right Alt {5}x (fg {6}, halo {7}); rehooks logged {8}" -f $case.name, $front, $s.Hook, $s.Downs, $s.Src, $extA5, $extFg, $p.Id, ([regex]::Matches((LogText), "re-installed")).Count
+    Write-Host $line; [void]$diag.Add($line)
+  }
+
+  # A: Halo's own window in front: the pill enters its listening state (no models: "Speech model not downloaded"), once.
+  Seed
+  $p = Launch
+  Check (HaloInFront $p) "dictation: Halo's window is in front"
+  Start-Sleep -Milliseconds 400
+  $box = PillBox
+  $pre = Shot "win-dict-halo-before"
+  $t = HoldDictKey 900 "win-dict-halo-held"
+  $held = [System.Drawing.Image]::FromFile((Join-Path (Resolve-Path $Out) "win-dict-halo-held.png"))
+  $s = Summ $t
+  Write-Host ("Halo in front: hook saw Right Alt {0}x, dictation downs {1} from [{2}], ignored dupes {3}, pill changed {4:P1}" -f $s.Hook, $s.Downs, $s.Src, $s.Ignored, (PixDiff $pre $held $box))
+  Check ($s.Downs -eq 1) "dictation key with Halo in front starts exactly one dictation (got $($s.Downs) from [$($s.Src)])"
+  Check ($s.NoModel -or $s.Listening) "pill enters its listening / 'Speech model not downloaded' state with Halo in front"
+  Check ((PixDiff $pre $held $box) -gt 0.05) "pill changes on screen while the key is held (Halo in front)"
+  $held.Dispose()
+
+  # B: Notepad in front, same press.
+  OtherWindowInFront
+  $fg = [W]::GetForegroundWindow()
+  Write-Host ("foreground: pid {0} '{1}'" -f [W]::Pid($fg), [W]::Text($fg))
+  Check ([W]::Pid($fg) -ne $p.Id) "dictation: another window is in front"
+  $t = HoldDictKey 900 "win-dict-notepad-held"
+  $s = Summ $t
+  Write-Host ("Notepad in front: hook saw Right Alt {0}x, dictation downs {1} from [{2}]" -f $s.Hook, $s.Downs, $s.Src)
+  Check ($s.Downs -eq 1) "dictation key with Notepad in front starts exactly one dictation (got $($s.Downs) from [$($s.Src)])"
+  Check ($s.NoModel -or $s.Listening) "pill enters its listening / 'Speech model not downloaded' state with Notepad in front"
+  Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+
+  # C: insertion into Halo's own focused field (onboarding's first-dictation box).
+  New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+  '{ "onboarded": false, "user_name": "CI", "hotkey_vk": 165, "hotkey_mods": 0 }' | Set-Content -Encoding UTF8 $settingsPath
+  $phrase = "hello from the halo test"
+  $p = Launch @{ HALO_TEST_TRANSCRIPT = $phrase; HALO_START_PAGE = "onboarding:first" }
+  $m = WaitLog "page: obox (-?\d+) (-?\d+) (\d+) (\d+) dpr ([\d.]+)" 12000
+  Check ($m -ne $null) "onboarding's first-dictation box is shown"
+  if ($m) {
+    $h = Main $p
+    $pt = New-Object W+POINT; [W]::ClientToScreen($h, [ref]$pt) | Out-Null
+    $dpr = [double]$m.Groups[5].Value
+    $cx = $pt.X + [int](([double]$m.Groups[1].Value + [double]$m.Groups[3].Value / 2) * $dpr)
+    $cy = $pt.Y + [int](([double]$m.Groups[2].Value + [double]$m.Groups[4].Value / 2) * $dpr)
+    [W]::Click($cx, $cy)
+    Start-Sleep -Milliseconds 700
+    Check ([W]::Pid([W]::GetForegroundWindow()) -eq $p.Id) "insert test: Halo's window is in front"
+    $t = HoldDictKey 900 "win-dict-onboarding-held"
+    Start-Sleep -Milliseconds 2500
+    Shot "win-dict-onboarding-inserted" | Out-Null
+    $s = Summ $t
+    $all = LogText
+    $vals = [regex]::Matches($all, 'page: obox value "(.*)"') | ForEach-Object { $_.Groups[1].Value }
+    $last = if ($vals) { @($vals)[-1] } else { "" }
+    Write-Host ("insert into Halo's box: downs {0} from [{1}], box now '{2}'" -f $s.Downs, $s.Src, $last)
+    Check ($s.Downs -eq 1) "insert test: one dictation from one press (got $($s.Downs))"
+    Check ($all -match '"phase":"inserted"') "insert test: pipeline reports the text inserted"
+    Check ($last -match [regex]::Escape($phrase)) "dictation lands in Halo's own onboarding box (box: '$last')"
+
+    # D: Esc while the key is held cancels: nothing more is inserted.
+    $before = (LogText).Length
+    [W]::Key(0xA5, $true, $true)
+    Start-Sleep -Milliseconds 600
+    [W]::Tap(0x1B, $false, 60)
+    Start-Sleep -Milliseconds 300
+    [W]::Key(0xA5, $false, $true)
+    Start-Sleep -Milliseconds 2500
+    $t = (LogText).Substring($before)
+    $vals = [regex]::Matches((LogText), 'page: obox value "(.*)"') | ForEach-Object { $_.Groups[1].Value }
+    $last2 = if ($vals) { @($vals)[-1] } else { "" }
+    Check ($t -match '"cancelled":true') "Esc cancels a dictation with Halo in front"
+    Check (-not ($t -match '"phase":"inserted"') -and $last2 -eq $last) "nothing inserted after Esc (box: '$last2')"
+  }
+  Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
+  Write-Host ""
+  $diag | ForEach-Object { Write-Host $_ }
+}
+
+if ($ext) { Stop-Process -Id $ext.Id -Force -ErrorAction SilentlyContinue }
+if (Test-Path $extLog) { Write-Host "--- other-process hook: $(@(Get-Content $extLog).Count) lines; first: $(@(Get-Content $extLog)[0])" }
 Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500
 Get-ChildItem (Join-Path $Out "halo-stderr-*.log") -ErrorAction SilentlyContinue | ForEach-Object {
   Write-Host "--- $($_.Name) ([halo] lines)"
-  Get-Content $_.FullName | Where-Object { $_ -like "*[[]halo]*" } | Select-Object -First 80 | ForEach-Object { Write-Host "  $_" }
+  Get-Content $_.FullName | Where-Object { $_ -like "*[[]halo]*" -and $_ -notlike "*level*" } | Select-Object -First 80 | ForEach-Object { Write-Host "  $_" }
 }
 Write-Host ""
 if ($fails.Count -gt 0) {

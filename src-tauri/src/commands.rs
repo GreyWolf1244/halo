@@ -29,7 +29,18 @@ pub fn app_info(app: AppHandle, st: State<'_, AppState>) -> Value {
         "models_dir": st.models_dir.to_string_lossy(),
         "compute": "CPU",
         "threads": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+        // HALO_NO_PAGE_KEYS=1 turns the page's forwarding off (CI diagnostics only).
+        "page_keys": crate::platform::PAGE_KEYS && std::env::var_os("HALO_NO_PAGE_KEYS").is_none(),
+        "debug_keys": pipeline::debug_keys(),
     })
+}
+
+/// The page's own diagnostics (HALO_DEBUG_KEYS=1 only; the CI UI test reads them).
+#[tauri::command(rename_all = "snake_case")]
+pub fn debug_log(msg: String) {
+    if pipeline::debug_keys() {
+        eprintln!("[halo] page: {}", msg.chars().take(300).collect::<String>());
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -129,6 +140,32 @@ pub fn hotkey_record(app: AppHandle, vk: u32, mods: u8) -> bool {
     crate::platform::set_capture(false);
     crate::pipeline::on_hotkey(&app, crate::platform::HotkeyEvent::Captured { vk, mods });
     true
+}
+
+/// Halo's own page saw the dictation key (Windows, Halo's window focused:
+/// the keyboard hook may not see keys there). `action` is "down", "up"
+/// (also sent when the page loses focus mid-press) or "cancel" (Esc). Goes
+/// through the same path as the hook, so a press both see starts one
+/// dictation. Returns whether the event was passed on.
+#[tauri::command(rename_all = "snake_case")]
+pub fn dictation_key(st: State<'_, AppState>, action: String) -> bool {
+    if !crate::platform::PAGE_KEYS || crate::platform::is_capturing() {
+        return false;
+    }
+    let ev = match action.as_str() {
+        "down" => crate::platform::HotkeyEvent::Down,
+        "up" => crate::platform::HotkeyEvent::Up,
+        "cancel" if crate::platform::is_listening() => crate::platform::HotkeyEvent::Cancel,
+        _ => return false,
+    };
+    if ev == crate::platform::HotkeyEvent::Down && st.settings.lock().unwrap().paused {
+        return false;
+    }
+    let tx = st.key_tx.lock().unwrap().clone();
+    match tx {
+        Some(tx) => tx.send((ev, crate::pipeline::KeySource::Page)).is_ok(),
+        None => false,
+    }
 }
 
 /// Linux/Wayland: open the desktop's shortcut dialog for Halo.

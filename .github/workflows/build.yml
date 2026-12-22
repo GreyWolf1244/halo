@@ -109,7 +109,7 @@ jobs:
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
 
-      - name: Windows UI test on the runner's desktop - the pill shows (idle, after a hover, after the hotkey) and Settings > Change records keys with Halo's window in front or not
+      - name: Windows UI test on the runner's desktop - pill shows; Settings > Change records keys; the dictation key works with Halo or Notepad in front and inserts into Halo's own box
         shell: pwsh
         run: .\scripts\win-ui-test.ps1 -Exe src-tauri\target\release\halo.exe -Out screens
 

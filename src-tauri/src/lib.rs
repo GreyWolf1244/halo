@@ -45,6 +45,8 @@ pub struct AppState {
     pub overlay: overlay::OverlayState,
     pub hook_error: Mutex<Option<String>>,
     pub last_latency: Mutex<db::Latency>,
+    /// Hotkey events from the hook and from the page, handled in order on one thread.
+    pub key_tx: Mutex<Option<std::sync::mpsc::Sender<(platform::HotkeyEvent, pipeline::KeySource)>>>,
 }
 
 pub fn now_ms() -> i64 {
@@ -166,6 +168,7 @@ pub fn run() {
                 overlay: overlay::OverlayState::default(),
                 hook_error: Mutex::new(None),
                 last_latency: Mutex::new(db::Latency::default()),
+                key_tx: Mutex::new(None),
             };
             state.overlay.locked.store(settings.pill_locked, Ordering::SeqCst);
             prune(&state);
@@ -174,7 +177,8 @@ pub fn run() {
 
             // Global hold-to-talk key.
             platform::init(&base);
-            let (tx, rx) = std::sync::mpsc::channel::<platform::HotkeyEvent>();
+            let (tx, rx) = std::sync::mpsc::channel::<(platform::HotkeyEvent, pipeline::KeySource)>();
+            *app.state::<AppState>().key_tx.lock().unwrap() = Some(tx.clone());
             let tx = Mutex::new(tx);
             if settings.paused {
                 platform::set_hotkey(0, 0);
@@ -182,7 +186,7 @@ pub fn run() {
                 platform::set_hotkey(settings.hotkey_vk, settings.hotkey_mods);
             }
             let res = platform::start_hook(Box::new(move |ev| {
-                let _ = tx.lock().unwrap().send(ev);
+                let _ = tx.lock().unwrap().send((ev, pipeline::KeySource::Hook));
             }));
             if settings.paused {
                 platform::set_hotkey(0, 0);
@@ -197,8 +201,8 @@ pub fn run() {
                 std::thread::Builder::new()
                     .name("halo-hotkey-events".into())
                     .spawn(move || {
-                        while let Ok(ev) = rx.recv() {
-                            pipeline::on_hotkey(&h, ev);
+                        while let Ok((ev, src)) = rx.recv() {
+                            pipeline::on_key_event(&h, ev, src);
                         }
                     })
                     .ok();
@@ -234,13 +238,22 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|w, e| {
-            if let WindowEvent::CloseRequested { api, .. } = e {
-                if w.label() == "main" {
-                    api.prevent_close();
-                    let _ = w.hide();
-                }
+        .on_window_event(|w, e| match e {
+            WindowEvent::CloseRequested { api, .. } if w.label() == "main" => {
+                api.prevent_close();
+                let _ = w.hide();
             }
+            // Halo's window took the keyboard: put the keyboard hook back in
+            // front of any hook installed after it (Windows; no-op elsewhere).
+            // Again a moment later, in case one is installed on activation.
+            WindowEvent::Focused(true) if w.label() == "main" => {
+                platform::rehook();
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    platform::rehook();
+                });
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
@@ -252,6 +265,8 @@ pub fn run() {
             commands::settings_set,
             commands::hotkey_capture,
             commands::hotkey_record,
+            commands::dictation_key,
+            commands::debug_log,
             commands::pause_toggle,
             commands::hotkey_configure,
             commands::input_permission_request,

@@ -14,7 +14,8 @@ use crate::platform::{self, HotkeyEvent};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -38,6 +39,9 @@ fn state(app: &AppHandle, phase: &str, extra: serde_json::Value) {
         for (k, x) in e {
             o.insert(k.clone(), x.clone());
         }
+    }
+    if debug_keys() {
+        eprintln!("[halo] state: {v}");
     }
     emit(app, "halo://state", v);
 }
@@ -76,6 +80,83 @@ fn target_json(t: &Target) -> serde_json::Value {
 }
 
 // ------------------------------------------------------------------ hotkey
+
+/// Who saw the dictation key: the system-wide listener (Windows hook, X11
+/// grab, Wayland portal) or Halo's own page (Windows, Halo's window focused).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    Hook = 1,
+    Page = 2,
+}
+
+/// Which source holds the key down right now (0 = nobody). Only touched on
+/// the halo-hotkey-events thread, which handles every key event in order.
+static PRESSED_BY: AtomicU8 = AtomicU8::new(0);
+
+/// HALO_DEBUG_KEYS=1: log key events and pill states (the CI UI test reads them).
+pub fn debug_keys() -> bool {
+    static D: OnceLock<bool> = OnceLock::new();
+    *D.get_or_init(|| std::env::var_os("HALO_DEBUG_KEYS").is_some())
+}
+
+/// HALO_TEST_TRANSCRIPT (CI UI test only): dictation runs without a
+/// microphone or speech model and "hears" this text, so insertion can be
+/// tested end to end on a machine with neither.
+fn test_transcript() -> Option<&'static str> {
+    static T: OnceLock<Option<String>> = OnceLock::new();
+    T.get_or_init(|| std::env::var("HALO_TEST_TRANSCRIPT").ok().filter(|t| !t.trim().is_empty())).as_deref()
+}
+
+/// Every hotkey event goes through here (on the halo-hotkey-events thread).
+/// A press seen by both the hook and the page starts one dictation: a Down
+/// while the other source holds the key is ignored, and the first Up (or the
+/// page losing focus) ends the press. A Down from the source that already
+/// holds it is a new press whose Up was lost (key changed mid-press), so it
+/// counts.
+pub fn on_key_event(app: &AppHandle, ev: HotkeyEvent, src: KeySource) {
+    // Only Windows has a second source (the page); elsewhere events pass
+    // straight through, as before (the Wayland tap-toggle fallback sends
+    // presses with no release).
+    if !platform::PAGE_KEYS {
+        return on_hotkey(app, ev);
+    }
+    let s = src as u8;
+    match ev {
+        HotkeyEvent::Down => {
+            let held = PRESSED_BY.load(Ordering::SeqCst);
+            if held != 0 && held != s {
+                if debug_keys() {
+                    eprintln!("[halo] dictation key down from {src:?}: ignored (already down)");
+                }
+                return;
+            }
+            PRESSED_BY.store(s, Ordering::SeqCst);
+            if debug_keys() {
+                eprintln!("[halo] dictation key down from {src:?}");
+            }
+            on_hotkey(app, ev);
+        }
+        HotkeyEvent::Up => {
+            if PRESSED_BY.swap(0, Ordering::SeqCst) == 0 {
+                if debug_keys() {
+                    eprintln!("[halo] dictation key up from {src:?}: ignored (not down)");
+                }
+                return;
+            }
+            if debug_keys() {
+                eprintln!("[halo] dictation key up from {src:?}");
+            }
+            on_hotkey(app, ev);
+        }
+        HotkeyEvent::Cancel => {
+            if debug_keys() {
+                eprintln!("[halo] cancel (Esc) from {src:?}");
+            }
+            on_hotkey(app, ev);
+        }
+        _ => on_hotkey(app, ev),
+    }
+}
 
 pub fn on_hotkey(app: &AppHandle, ev: HotkeyEvent) {
     let st = app.state::<AppState>();
@@ -150,7 +231,8 @@ pub fn on_hotkey(app: &AppHandle, ev: HotkeyEvent) {
 
 pub fn start(app: &AppHandle) {
     let st = app.state::<AppState>();
-    if !models::is_ready(&st.models_dir, &models::STT) {
+    let fake = test_transcript().is_some();
+    if !fake && !models::is_ready(&st.models_dir, &models::STT) {
         if !st.settings.lock().unwrap().onboarded {
             return; // first-run key test: the onboarding page just watches halo://key
         }
@@ -160,7 +242,7 @@ pub fn start(app: &AppHandle) {
     }
     let settings = st.settings.lock().unwrap().clone();
     // Mic first so the first word isn't lost while focus is looked up.
-    let rec = match Recorder::start(settings.mic.clone()) {
+    let rec = match if fake { Ok(Recorder::silent()) } else { Recorder::start(settings.mic.clone()) } {
         Ok(r) => r,
         Err(e) => {
             error(app, "Microphone unavailable", &e, false);
@@ -327,7 +409,10 @@ fn process(app: &AppHandle, samples: Vec<f32>, duration_ms: u32, start_target: T
     // 1. Speech -> text
     stage(app, "transcribe", "active", None);
     let t = Instant::now();
-    let raw = st.stt.transcribe(&samples).map_err(|e| ("Couldn't transcribe".to_string(), e))?;
+    let raw = match test_transcript() {
+        Some(t) => t.to_string(),
+        None => st.stt.transcribe(&samples).map_err(|e| ("Couldn't transcribe".to_string(), e))?,
+    };
     lat.stt = Some(ms(t));
     stage(app, "transcribe", "done", lat.stt);
     if raw.trim().is_empty() {

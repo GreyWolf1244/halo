@@ -136,7 +136,16 @@ export function start(ctx, onFinish) {
       p.innerHTML = `<div class="lbl">Step 6 · First dictation</div><div class="h1">Say something</div><div class="sub">Click in the box, then ${ctx.settings.mode === 'toggle' ? 'tap' : 'hold'} <b>${esc(key)}</b> and say: “Um, so this is my first dictation with Halo, and it's actually really fast.”</div>
         <div class="box"><textarea class="input" id="obox" style="min-height:120px;font-size:15px" placeholder="Your words land here…"></textarea><div class="k mt8" id="ofirst">Watch the pill at the bottom of your screen.</div></div>
         <div class="onb-actions"><button class="btn ghost" id="b">Back</button><button class="btn" id="ofinish">Skip and finish</button></div>`;
-      setTimeout(() => $('#obox', p).focus(), 300);
+      setTimeout(() => {
+        const box = $('#obox', p);
+        box.focus();
+        // CI UI test (HALO_DEBUG_KEYS): where the box is, so it can click into it.
+        if (ctx.info?.debug_keys) {
+          const r = box.getBoundingClientRect();
+          ctx.call('debug_log', { msg: `obox ${Math.round(r.left)} ${Math.round(r.top)} ${Math.round(r.width)} ${Math.round(r.height)} dpr ${window.devicePixelRatio}` }).catch(() => {});
+          box.addEventListener('input', () => ctx.call('debug_log', { msg: `obox value ${JSON.stringify(box.value)}` }).catch(() => {}));
+        }
+      }, 700);
       $('#b', p).onclick = back;
       $('#ofinish', p).onclick = finish;
     },
@@ -186,5 +195,7 @@ export function start(ctx, onFinish) {
     onFinish && onFinish();
   }
 
+  // Jump to a step (HALO_START_PAGE=onboarding:<step>, used by UI tests).
+  ctx.onboardingStep = (name) => { const i = STEPS.indexOf(name); if (i >= 0 && root.isConnected) show(i); };
   show(0);
 }

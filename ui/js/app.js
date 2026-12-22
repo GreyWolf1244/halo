@@ -4,6 +4,8 @@
 import { call, on, isTauri } from './api.js';
 import { installSpringEasings, setReducedMotion, spring } from './motion.js';
 import { icon, esc, toast, $, $$ } from './ui.js';
+import { attachDictKey } from './dictkey.js';
+import { isRecording } from './keyrec.js';
 
 const PAGES = ['Home', 'History', 'Stats', 'Speakers', 'Dictionary', 'Models', 'Settings'];
 const loaders = {
@@ -141,6 +143,21 @@ async function boot() {
   // Linux has no Mica: use the plain, solid look.
   if (ctx.info?.platform === 'linux') document.documentElement.classList.add('linux', 'solid');
   applyAppearance(ctx.settings);
+  // Windows: the dictation key works with Halo's own window in front too (dictkey.js).
+  if (ctx.info?.page_keys) {
+    let listening = false;
+    on('halo://state', (s) => { listening = s.phase === 'listening'; });
+    on('halo://hotkey', (h) => { if (h.vk) { ctx.settings.hotkey_vk = h.vk; ctx.settings.hotkey_mods = h.mods; } });
+    attachDictKey(window, document, {
+      send: (action) => {
+        if (ctx.info?.debug_keys) call('debug_log', { msg: `dictation key ${action}` }).catch(() => {});
+        call('dictation_key', { action }).catch(() => {});
+      },
+      getKey: () => ({ vk: ctx.settings.hotkey_vk, mods: ctx.settings.hotkey_mods, paused: ctx.settings.paused }),
+      isRecording,
+      isListening: () => listening,
+    });
+  }
   wireTitlebar();
   renderSide();
   const hash = (location.hash || '').slice(1);
@@ -151,7 +168,10 @@ async function boot() {
   }
   go(start);
 
-  on('halo://navigate', (p) => go(p.charAt(0).toUpperCase() + p.slice(1)));
+  on('halo://navigate', (p) => {
+    if (p.startsWith('onboarding:')) { ctx.onboardingStep?.(p.slice(11)); return; }
+    go(p.charAt(0).toUpperCase() + p.slice(1));
+  });
   on('halo://settings', (s) => { ctx.settings = { ...ctx.settings, ...s }; applyAppearance(ctx.settings); renderSideFooter(); ctx.current?.onEvent?.('settings', s); });
   on('halo://models-changed', () => { renderSideFooter(); ctx.current?.onEvent?.('models-changed'); });
   on('halo://model-progress', (p) => ctx.current?.onEvent?.('model-progress', p));

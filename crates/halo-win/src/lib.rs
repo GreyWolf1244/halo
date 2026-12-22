@@ -38,7 +38,7 @@ pub const MOD_WIN: u8 = 8;
 pub const INJECT_MAGIC: usize = 0x4841_4C4F; // "HALO"
 
 #[cfg(windows)]
-pub use hotkey::{is_capturing, set_active, set_capture, set_hotkey, set_suppress, start_hook};
+pub use hotkey::{is_active, is_capturing, rehook, set_active, set_capture, set_hotkey, set_suppress, start_hook};
 #[cfg(windows)]
 pub use focus::{focus_info, foreground_window};
 #[cfg(windows)]
@@ -57,6 +57,10 @@ mod stubs {
         false
     }
     pub fn set_suppress(_on: bool) {}
+    pub fn rehook() {}
+    pub fn is_active() -> bool {
+        false
+    }
     pub fn focus_info() -> FocusInfo {
         FocusInfo::default()
     }

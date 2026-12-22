@@ -71,6 +71,16 @@ impl Recorder {
         }
     }
 
+    /// A recorder with no microphone behind it (HALO_TEST_TRANSCRIPT, CI only).
+    pub fn silent() -> Recorder {
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = stop_rx.recv();
+            Ok(())
+        });
+        Recorder { stop_tx, handle, live: Live { buf: Arc::new(Mutex::new(Vec::new())), rate: TARGET_RATE } }
+    }
+
     /// Stop and return all audio at 16 kHz mono.
     pub fn stop(self) -> Result<Vec<f32>, String> {
         let _ = self.stop_tx.send(());

@@ -5,6 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { diffWords, diffSummary, computeStats, nearestEdge, pillRect, edgePos, fmtMinutes, fmtMs, weekday, wordCount } from '../ui/js/logic.js';
 import { springCurve } from '../ui/js/motion.js';
 import { codeToVk, createKeyRecorder, attachKeyRecorder, MOD_CTRL, MOD_ALT } from '../ui/js/keyrec.js';
+import { createDictKey, attachDictKey } from '../ui/js/dictkey.js';
 
 let n = 0;
 const t = (name, fn) => { fn(); n++; console.log('ok -', name); };
@@ -165,6 +166,72 @@ t('settings + onboarding record keys through keyrec (not only the backend)', () 
     assert.ok(/stopRecording\(/.test(src), `${f} stops recording`);
     assert.ok(!/hotkey_capture', \{ on: true \}/.test(src), `${f} must not call hotkey_capture directly`);
   }
+});
+
+t('dictation key from Halo\'s own page (Windows fallback)', () => {
+  const ev = (type, code, o = {}) => { const e = { type, code, repeat: false, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, prevented: 0, preventDefault() { this.prevented++; }, stopPropagation() {}, ...o }; return e; };
+  let sent = [];
+  let key = { vk: 0xa5, mods: 0, paused: false };
+  let recording = false, listening = false;
+  const dk = createDictKey({ send: (a) => sent.push(a), getKey: () => key, isRecording: () => recording, isListening: () => listening });
+  // Right Alt down/up: one down, auto-repeat ignored, one up, Alt swallowed both ways (no menu).
+  const d = ev('keydown', 'AltRight', { altKey: true });
+  assert.equal(dk.onKey(d), true); assert.equal(d.prevented, 1);
+  assert.equal(dk.onKey(ev('keydown', 'AltRight', { altKey: true, repeat: true })), true);
+  const u = ev('keyup', 'AltRight');
+  assert.equal(dk.onKey(u), true); assert.equal(u.prevented, 1);
+  assert.deepEqual(sent, ['down', 'up']);
+  // Other keys pass through untouched; a stray key-up sends nothing.
+  sent = [];
+  const a = ev('keydown', 'KeyA');
+  assert.equal(dk.onKey(a), false); assert.equal(a.prevented, 0);
+  assert.equal(dk.onKey(ev('keyup', 'AltRight')), true);
+  assert.deepEqual(sent, []);
+  // Losing focus mid-press releases (never stuck listening); a second blur does nothing.
+  dk.onKey(ev('keydown', 'AltRight', { altKey: true }));
+  dk.onBlur(); dk.onBlur();
+  assert.deepEqual(sent, ['down', 'up']);
+  assert.equal(dk.pressed, false);
+  // Esc cancels only while dictating, and is swallowed then.
+  sent = [];
+  const e1 = ev('keydown', 'Escape');
+  assert.equal(dk.onKey(e1), false); assert.equal(e1.prevented, 0);
+  listening = true;
+  const e2 = ev('keydown', 'Escape');
+  assert.equal(dk.onKey(e2), true); assert.equal(e2.prevented, 1);
+  assert.deepEqual(sent, ['cancel']);
+  listening = false;
+  // Recording a new key: the page's recorder owns keys, nothing is sent.
+  sent = []; recording = true;
+  assert.equal(dk.onKey(ev('keydown', 'AltRight', { altKey: true })), false);
+  recording = false;
+  assert.deepEqual(sent, []);
+  // Combos: Ctrl+F9 needs Ctrl; paused does nothing.
+  key = { vk: 0x78, mods: MOD_CTRL };
+  assert.equal(dk.onKey(ev('keydown', 'F9')), false);
+  dk.onKey(ev('keydown', 'F9', { ctrlKey: true })); dk.onKey(ev('keyup', 'F9'));
+  assert.deepEqual(sent, ['down', 'up']);
+  sent = []; key = { vk: 0xa5, mods: 0, paused: true };
+  assert.equal(dk.onKey(ev('keydown', 'AltRight', { altKey: true })), false);
+  assert.deepEqual(sent, []);
+  // Wiring: capture-phase listeners, blur and hidden release, detach removes all.
+  const L = {}; const add = (t) => (n, f, c) => { (L[t + n] ||= []).push([f, c]); }; const rm = (t) => (n, f) => { L[t + n] = (L[t + n] || []).filter(([g]) => g !== f); };
+  const win = { addEventListener: add('w'), removeEventListener: rm('w') };
+  const doc = { visibilityState: 'visible', addEventListener: add('d'), removeEventListener: rm('d') };
+  sent = []; key = { vk: 0xa5, mods: 0 };
+  const w = attachDictKey(win, doc, { send: (x) => sent.push(x), getKey: () => key });
+  assert.equal(L.wkeydown[0][1], true); assert.equal(L.wkeyup[0][1], true);
+  L.wkeydown[0][0](ev('keydown', 'AltRight', { altKey: true }));
+  doc.visibilityState = 'hidden'; L.dvisibilitychange[0][0]();
+  assert.deepEqual(sent, ['down', 'up']);
+  w.detach();
+  assert.equal(L.wkeydown.length + L.wkeyup.length + L.wblur.length + L.dvisibilitychange.length, 0);
+});
+
+t('the main window forwards the dictation key only where the backend asks (page_keys)', () => {
+  const src = readFileSync(new URL('../ui/js/app.js', import.meta.url), 'utf8');
+  assert.ok(/if \(ctx\.info\?\.page_keys\)[\s\S]{0,400}attachDictKey\(window, document/.test(src));
+  assert.ok(/call\('dictation_key', \{ action \}\)/.test(src));
 });
 
 console.log(`\n${n} UI test groups passed`);

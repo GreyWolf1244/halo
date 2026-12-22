@@ -17,9 +17,10 @@
      makes dictation "hear" a fixed sentence without mic or model, and the
      box must end up holding it. Esc while held cancels (nothing inserted).
      Diagnostics (never fail the run): the same press with the page fallback
-     off, with and without re-hooking, and a second low-level hook in another
-     process started before Halo, to show which hooks see keys while Halo is
-     in front.
+     off, with low-level hooks in another process installed before Halo and
+     after Halo is in front, to show which hooks run while Halo is in front.
+     (Dec 2026 on the runner: none run, Halo's included, unless a hook from
+     another process was installed after Halo came to the front.)
 
   Usage: scripts/win-ui-test.ps1 -Exe path\to\halo.exe -Out screens [-Only pill|keys|dict]
   Exit code 0 = every check passed. Prints a diagnostic table either way.
@@ -134,7 +135,7 @@ $script:launches = 0
 function Launch($extra = @{}) {
   Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Milliseconds 500
-  foreach ($k in "HALO_NO_PAGE_KEYS", "HALO_NO_REHOOK", "HALO_REHOOK_EVERY_MS", "HALO_TEST_TRANSCRIPT") { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+  foreach ($k in "HALO_NO_PAGE_KEYS", "HALO_TEST_TRANSCRIPT") { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
   $env:HALO_START_PAGE = "settings"
   $env:HALO_DEBUG_KEYS = "1"
   foreach ($k in $extra.Keys) { Set-Item "env:$k" $extra[$k] }
@@ -359,9 +360,7 @@ if ($Only -ne "pill" -and $Only -ne "keys") {
   $diag = New-Object System.Collections.ArrayList
   # Diagnostics first (never fail): Halo in front, page fallback off.
   foreach ($case in @(
-      @{ name = "hook only, no re-hook"; env = @{ HALO_NO_PAGE_KEYS = "1"; HALO_NO_REHOOK = "1" } },
-      @{ name = "hook only, re-hook on focus"; env = @{ HALO_NO_PAGE_KEYS = "1" } },
-      @{ name = "hook only, re-hook every 100 ms"; env = @{ HALO_NO_PAGE_KEYS = "1"; HALO_REHOOK_EVERY_MS = "100" } },
+      @{ name = "hook only (page fallback off)"; env = @{ HALO_NO_PAGE_KEYS = "1" } },
       @{ name = "hook only, plus a hook in another process installed after Halo is in front"; env = @{ HALO_NO_PAGE_KEYS = "1" }; late = $true })) {
     Seed
     $p = Launch $case.env
@@ -380,7 +379,7 @@ if ($Only -ne "pill" -and $Only -ne "keys") {
     $extFg = (@($ex | Where-Object { $_ -match "vk=0xa5" } | ForEach-Object { if ($_ -match "fg_pid=(\d+)") { $matches[1] } }) | Select-Object -Unique) -join ','
     $lateA5 = ""
     if ($late) { Stop-Process -Id $late.Id -Force -ErrorAction SilentlyContinue; $lateA5 = "; hook installed after Halo in front saw Right Alt $(@(Get-Content $lateLog -ErrorAction SilentlyContinue | Where-Object { $_ -match 'vk=0xa5' }).Count)x ($(@(Get-Content $lateLog -ErrorAction SilentlyContinue).Count) lines)" }
-    $line = "DIAG  {0}: halo in front={1}; halo hook saw Right Alt {2}x; dictation downs {3} ({4}); hook installed before Halo saw Right Alt {5}x (fg {6}, halo {7}); rehooks logged {8}{9}" -f $case.name, $front, $s.Hook, $s.Downs, $s.Src, $extA5, $extFg, $p.Id, ([regex]::Matches((LogText), "re-install")).Count, $lateA5
+    $line = "DIAG  {0}: halo in front={1}; halo hook saw Right Alt {2}x; dictation downs {3} ({4}); hook installed before Halo saw Right Alt {5}x (fg {6}, halo {7}){8}" -f $case.name, $front, $s.Hook, $s.Downs, $s.Src, $extA5, $extFg, $p.Id, $lateA5
     Write-Host $line; [void]$diag.Add($line)
   }
 

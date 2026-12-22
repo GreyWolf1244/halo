@@ -8,13 +8,6 @@ pub use halo_linux::{copy_text, focus_info, is_capturing, paste_text, set_active
 
 pub use halo_win::HotkeyEvent;
 
-/// Halo's own window has the keyboard. Windows: put the low-level keyboard
-/// hook back at the front of the hook chain (see halo_win::rehook).
-pub fn rehook() {
-    #[cfg(windows)]
-    halo_win::rehook();
-}
-
 /// A dictation is listening (Esc cancels it).
 pub fn is_listening() -> bool {
     #[cfg(windows)]
@@ -28,8 +21,9 @@ pub fn is_listening() -> bool {
 }
 
 /// Halo's own page forwards the dictation key to the backend while Halo's
-/// window is focused (Windows: the hook can't be relied on there). Linux's
-/// X11 grab and the Wayland portal see the key with Halo focused.
+/// window is focused (Windows doesn't run the low-level keyboard hook while
+/// Halo's own window is in front; see halo-win hotkey.rs). Linux's X11 grab
+/// and the Wayland portal see the key with Halo focused.
 pub const PAGE_KEYS: bool = cfg!(windows);
 
 /// Call before Tauri starts (Linux picks the GTK backend for the pill here).

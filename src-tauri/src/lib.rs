@@ -243,16 +243,6 @@ pub fn run() {
                 api.prevent_close();
                 let _ = w.hide();
             }
-            // Halo's window took the keyboard: put the keyboard hook back in
-            // front of any hook installed after it (Windows; no-op elsewhere).
-            // Again a moment later, in case one is installed on activation.
-            WindowEvent::Focused(true) if w.label() == "main" => {
-                platform::rehook();
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                    platform::rehook();
-                });
-            }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![

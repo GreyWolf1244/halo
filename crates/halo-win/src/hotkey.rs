@@ -11,11 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW,
-    SetTimer, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage,
+    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 type Callback = Box<dyn Fn(HotkeyEvent) + Send + Sync>;
@@ -37,28 +35,6 @@ static CAPTURE_SWALLOW_UP: AtomicU32 = AtomicU32::new(0);
 static DEBUG: AtomicBool = AtomicBool::new(false);
 
 const VK_ESCAPE: u32 = 0x1B;
-/// Posted to the hook thread: take the hook out and put it back in, so it is
-/// first in the system's chain of low-level keyboard hooks again.
-const WM_REHOOK: u32 = WM_APP + 0x48;
-static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
-/// HALO_NO_REHOOK=1 turns re-hooking off (diagnostics in the CI UI test).
-static NO_REHOOK: AtomicBool = AtomicBool::new(false);
-
-/// Re-install the hook (on the hook thread). Halo calls this when its own
-/// window is activated: low-level hooks run newest first, and a hook another
-/// component installed after Halo's (see win-ui-test.ps1) can end the chain
-/// before Halo's hook is reached.
-pub fn rehook() {
-    if NO_REHOOK.load(Ordering::Relaxed) {
-        return;
-    }
-    let tid = HOOK_THREAD.load(Ordering::SeqCst);
-    if tid != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(tid, WM_REHOOK, WPARAM(0), LPARAM(0));
-        }
-    }
-}
 
 fn foreground_pid() -> u32 {
     unsafe {
@@ -78,6 +54,7 @@ pub fn set_active(on: bool) {
     ACTIVE.store(on, Ordering::SeqCst);
 }
 
+/// A dictation is listening (Esc cancels it).
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }
@@ -88,9 +65,9 @@ pub fn set_suppress(on: bool) {
 
 /// Next key pressed is reported as `Captured` (and swallowed) instead of acting as the hotkey.
 ///
-/// The hook sees every key whichever window is in front, Halo's own included,
-/// so recording works with the Settings page focused (the page also listens
-/// for keys itself as a fallback; see ui/js/keyrec.js). Esc cancels.
+/// The hook sees keys whichever other window is in front; with Halo's own
+/// window in front Windows doesn't run it, and the page records the key
+/// itself (ui/js/keyrec.js). Esc cancels.
 pub fn set_capture(on: bool) {
     CAPTURE_PENDING.store(0, Ordering::SeqCst);
     CAPTURE.store(on, Ordering::SeqCst);
@@ -228,12 +205,18 @@ fn handle(vk: u32, down: bool, up: bool) -> bool {
 }
 
 /// Install the hook on a dedicated thread. Call once.
+///
+/// Windows doesn't run this hook while Halo's own window is in front (CI,
+/// Dec 2026: no low-level hook in the chain fired while Halo's window had
+/// the keyboard, with the hook re-installed on focus or every 100 ms either;
+/// it fired again once a hook in another process was installed in front of
+/// it). Halo's page forwards the dictation key itself then (ui/js/dictkey.js,
+/// dictation_key), and records keys itself (ui/js/keyrec.js).
 pub fn start_hook(cb: Callback) -> Result<(), String> {
     if CALLBACK.set(cb).is_err() {
         return Err("Hook already started".into());
     }
     DEBUG.store(std::env::var_os("HALO_DEBUG_KEYS").is_some(), Ordering::SeqCst);
-    NO_REHOOK.store(std::env::var_os("HALO_NO_REHOOK").is_some(), Ordering::SeqCst);
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
     std::thread::Builder::new()
         .name("halo-hotkey".into())
@@ -245,50 +228,17 @@ pub fn start_hook(cb: Callback) -> Result<(), String> {
                     return;
                 }
             };
-            let mut hook: HHOOK = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0) {
-                Ok(h) => {
-                    HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0) {
+                Ok(_hook) => {
                     let _ = tx.send(Ok(()));
-                    h
                 }
                 Err(e) => {
                     let _ = tx.send(Err(format!("Couldn't install the keyboard hook: {e}")));
                     return;
                 }
-            };
-            // HALO_REHOOK_EVERY_MS (CI diagnostics): re-install on a timer too.
-            let every: u32 = std::env::var("HALO_REHOOK_EVERY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-            if every > 0 {
-                SetTimer(None, 0, every, None);
             }
-            let mut timer_rehooks = 0u32;
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                if msg.hwnd.0.is_null() && msg.message == WM_TIMER && every > 0 {
-                    if let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0) {
-                        let _ = UnhookWindowsHookEx(hook);
-                        hook = h;
-                        timer_rehooks += 1;
-                        if DEBUG.load(Ordering::Relaxed) && timer_rehooks % 25 == 1 {
-                            eprintln!("[halo] hook: timer re-install #{timer_rehooks} (fg_pid={})", foreground_pid());
-                        }
-                    }
-                    continue;
-                }
-                if msg.hwnd.0.is_null() && msg.message == WM_REHOOK {
-                    // New hook first, then drop the old one, so no key slips through.
-                    match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0) {
-                        Ok(h) => {
-                            let _ = UnhookWindowsHookEx(hook);
-                            hook = h;
-                            if DEBUG.load(Ordering::Relaxed) {
-                                eprintln!("[halo] hook: re-installed (fg_pid={})", foreground_pid());
-                            }
-                        }
-                        Err(e) => eprintln!("[halo] hook: re-install failed: {e}"),
-                    }
-                    continue;
-                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

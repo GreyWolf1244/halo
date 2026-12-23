@@ -1,7 +1,6 @@
 //! Layer 2: who is talking. 3D-Speaker ERes2Net embeddings through sherpa-onnx,
 //! matched against enrolled profiles (cosine, see halo_core::voice).
 
-use crate::models::{self, SPEAKER};
 use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -12,8 +11,9 @@ pub struct SpeakerId {
 }
 
 impl SpeakerId {
-    pub fn new(models_dir: &Path) -> Self {
-        SpeakerId { path: models::dest_path(models_dir, &SPEAKER), ext: Mutex::new(None) }
+    /// `path`: the ERes2Net .onnx file.
+    pub fn new(path: &Path) -> Self {
+        SpeakerId { path: path.to_path_buf(), ext: Mutex::new(None) }
     }
 
     pub fn is_loaded(&self) -> bool {

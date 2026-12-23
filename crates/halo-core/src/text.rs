@@ -797,6 +797,77 @@ pub fn lower_first(s: &str) -> String {
     lowercase_first(s)
 }
 
+// ---------------------------------------------------------------- LLM gate
+
+const NUMBER_WORDS: &[&str] = &[
+    "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "percent",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+];
+const CORRECTION_CUES: &[&[&str]] = &[
+    &["no", "wait"], &["wait", "no"], &["i", "mean"], &["scratch", "that"], &["or", "rather"], &["no", "no"], &["sorry"],
+    &["you", "know"], &["kind", "of", "like"], &["actually", "no"], &["let", "me", "rephrase"],
+];
+
+/// Does this transcript need the LLM cleanup pass, or is it already clean
+/// enough for the rule-based passes (filler stripping, the grammar check)?
+/// The LLM is the slowest stage on CPU, so it runs only when there is
+/// something only it can fix: fillers and false starts, repeated phrases,
+/// self-corrections ("six, no wait, seven"), "like" as a filler, a long run
+/// with no punctuation at all, or (formal style) numbers to turn into digits.
+pub fn needs_llm(text: &str, style: Style) -> bool {
+    let w = words(text);
+    if w.len() < 3 {
+        return false;
+    }
+    if w.iter().any(|x| FILLERS.contains(&x.as_str())) {
+        return true;
+    }
+    for i in 0..w.len() {
+        // Doubled word ("the the") or phrase ("can you can you").
+        if i + 1 < w.len() && w[i] == w[i + 1] && !OK_DOUBLES.contains(&w[i].as_str()) {
+            return true;
+        }
+        if i + 3 < w.len() && w[i] == w[i + 2] && w[i + 1] == w[i + 3] {
+            return true;
+        }
+        for cue in CORRECTION_CUES {
+            if i + cue.len() <= w.len() && cue.iter().zip(&w[i..]).all(|(a, b)| *a == b) {
+                return true;
+            }
+        }
+    }
+    // "like" as a filler: set off by commas ("I mean, like, it was").
+    let lower = text.to_lowercase();
+    if lower.contains(", like,") || lower.starts_with("like,") {
+        return true;
+    }
+    if w.len() >= 12 && !text.chars().any(|c| matches!(c, '.' | ',' | '?' | '!')) {
+        return true;
+    }
+    if style == Style::Formal && w.iter().any(|x| NUMBER_WORDS.contains(&x.as_str())) {
+        return true;
+    }
+    false
+}
+
+/// A word that sounds like a vocabulary word (or a learned "misheard" word)
+/// but isn't spelled as one: the LLM gets a look, since it can fix it in context.
+pub fn vocab_suspect(text: &str, vocab: &[String], misheard: &[String]) -> bool {
+    if vocab.is_empty() && misheard.is_empty() {
+        return false;
+    }
+    let ws = words(text);
+    let exact: Vec<String> = vocab.iter().map(|v| norm(v)).collect();
+    if misheard.iter().any(|m| {
+        let m = words(m);
+        !m.is_empty() && ws.windows(m.len()).any(|w| w == m.as_slice())
+    }) {
+        return true;
+    }
+    let codes: Vec<String> = exact.iter().filter(|v| v.len() >= 3).map(|v| soundex(v)).collect();
+    ws.iter().filter(|w| w.len() >= 3 && !exact.contains(w)).any(|w| codes.contains(&soundex(w)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,5 +972,33 @@ mod tests {
         assert!((change_rate("a b c d", "a b c d") - 0.0).abs() < 1e-9);
         assert!((change_rate("um a b c", "a b c") - 0.25).abs() < 1e-9);
         assert_eq!(word_count("Hello, world — 42 !"), 3);
+    }
+
+    #[test]
+    fn llm_gate() {
+        // Clean dictation skips the LLM.
+        assert!(!needs_llm("Can you pick up milk on the way home?", Style::Casual));
+        assert!(!needs_llm("We won the qualification match, but we lost in the semifinals.", Style::Casual));
+        assert!(!needs_llm("Thanks for the help today. See you on Tuesday.", Style::Formal));
+        assert!(!needs_llm("ok thanks", Style::Casual));
+        assert!(!needs_llm("I had had enough of it.", Style::Casual));
+        // Disfluent dictation runs it.
+        assert!(needs_llm("Um, so I think we should, uh, meet at four.", Style::Casual));
+        assert!(needs_llm("Hey can you can you send me the notes?", Style::Casual));
+        assert!(needs_llm("Bring the the new intake.", Style::Casual));
+        assert!(needs_llm("I'll be there at six, no wait, at seven.", Style::Casual));
+        assert!(needs_llm("Yeah, I mean, like, it was pretty good, you know.", Style::Casual));
+        assert!(needs_llm("so the robot goes forward and then it turns and then it goes back to the start", Style::Casual));
+        assert!(needs_llm("The robot drives forward twenty four inches.", Style::Formal));
+        assert!(!needs_llm("The robot drives forward twenty four inches.", Style::Casual));
+    }
+
+    #[test]
+    fn vocab_suspects() {
+        let v = vec!["VEXcode".to_string(), "odometry".to_string()];
+        assert!(!vocab_suspect("We use VEXcode for the robot.", &v, &[]));
+        assert!(vocab_suspect("We use vex code for odomitry.", &v, &[]));
+        assert!(!vocab_suspect("Pick up milk.", &[], &[]));
+        assert!(vocab_suspect("the odom a tree works", &[], &["odom a tree".to_string()]));
     }
 }

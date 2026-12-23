@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 halo-core = { path = "../crates/halo-core" }
+halo-engine = { path = "../crates/halo-engine" }
 halo-win = { path = "../crates/halo-win" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-autostart = "2"

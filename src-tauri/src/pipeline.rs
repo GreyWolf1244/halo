@@ -3,8 +3,17 @@
 //! 1 Parakeet -> 2 speaker ID -> voice commands + vocabulary ->
 //! 3 LLM cleanup -> 4 punctuation/grammar check -> 5 smart insert -> history.
 //! Every layer is timed; layers 2-5 can be switched off in Settings.
+//!
+//! v0.1.7 speed: the release input ends a fixed quiet tail after the last
+//! voiced moment (halo_engine::vad), so while the key is still held and the
+//! user has paused, the heavy layers (1-3) run ahead on exactly that input
+//! (Tachys, halo_engine::tachys); on release the finished result is used if
+//! the input didn't change. STT and speaker ID run side by side, the LLM
+//! runs only when the text needs it (halo_core::text::needs_llm), and a
+//! press after a long idle re-warms the models while the user talks.
 
 use crate::audio::{self, Recorder};
+use halo_engine::{core, tachys::Tachys};
 use crate::db::{Dictation, Latency, Speaker};
 use crate::{models, now_ms, tray, AppState};
 use halo_core::field::{self, FieldKind, InsertMethod, Target};
@@ -22,6 +31,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub struct Session {
     rec: Recorder,
+    tachys: Arc<Tachys<core::Heard>>,
     started: Instant,
     stop: Arc<AtomicBool>,
     target: Target,
@@ -229,6 +239,68 @@ pub fn on_hotkey(app: &AppHandle, ev: HotkeyEvent) {
 
 // ------------------------------------------------------------------ session
 
+/// When the last dictation finished (for the re-warm after a long idle).
+static LAST_DONE: Mutex<Option<Instant>> = Mutex::new(None);
+const REWARM_AFTER: Duration = Duration::from_secs(20);
+
+/// The speaker profile (if any) a take's embedding confidently matches, without changing it.
+fn match_speaker(speakers: &[Speaker], e: &[f32]) -> Option<(Speaker, voice::Match)> {
+    let cents: Vec<Vec<f32>> = speakers.iter().map(|s| s.centroid.clone()).collect();
+    voice::best_match(e, &cents).filter(|m| m.confident).map(|m| (speakers[m.index].clone(), m))
+}
+
+/// Should the release (and the speculative pass) embed the voice?
+fn speaker_wanted(st: &AppState, settings: &crate::settings::Settings) -> bool {
+    settings.layers.speaker && models::is_ready(&st.models_dir, &models::SPEAKER) && !st.db.lock().unwrap().speakers().is_empty()
+}
+
+/// The LLM request the release would make for this transcript, or None if the
+/// release wouldn't call the LLM. Shared by the speculative pass and `process`
+/// so both make the very same request (the LLM remembers its answer).
+fn cleanup_plan(st: &AppState, settings: &crate::settings::Settings, raw: &str, speaker: Option<&Speaker>, app_key: &str) -> (Dict, text::CommandResult, String, Style, bool) {
+    let dict = load_dict(st, speaker.map(|s| s.id));
+    let cmd = text::apply_voice_commands(raw, &dict.commands);
+    let learned: HashMap<String, String> = speaker.map(|s| s.corrections.iter().cloned().collect()).unwrap_or_default();
+    let (working, _vocab_fixes) = text::correct_vocabulary(&cmd.text, &dict.vocab, &learned);
+    let style = style_for(settings, app_key, speaker);
+    let cleanup_on = settings.layers.cleanup && style != Style::Verbatim;
+    let llm_ready = models::is_ready(&st.models_dir, models::llm_for(&settings.llm_size));
+    let fixes_from: Vec<String> = speaker.map(|s| s.corrections.iter().map(|(a, _)| a.clone()).collect()).unwrap_or_default();
+    let use_llm = cleanup_on
+        && llm_ready
+        && !working.trim().is_empty()
+        && (!fast_cleanup() || text::needs_llm(&working, style) || text::vocab_suspect(&working, &dict.vocab, &fixes_from));
+    (dict, cmd, working, style, use_llm)
+}
+
+/// HALO_ALWAYS_LLM=1 runs the LLM on every dictation (v0.1.6 behaviour).
+fn fast_cleanup() -> bool {
+    static F: OnceLock<bool> = OnceLock::new();
+    *F.get_or_init(|| std::env::var_os("HALO_ALWAYS_LLM").is_none())
+}
+
+/// What the speculative pass runs: layers 1-3 on the canonical input, no side effects.
+fn spec_runner(app: &AppHandle, target: Target, settings: crate::settings::Settings) -> halo_engine::tachys::Runner<core::Heard> {
+    let app = app.clone();
+    Arc::new(move |input: &[f32], cancel: &AtomicBool| {
+        let st = app.state::<AppState>();
+        let want_spk = speaker_wanted(&st, &settings);
+        let h = core::hear(&st.stt, if want_spk { Some(&*st.spk) } else { None }, input, true).ok()?;
+        if cancel.load(Ordering::SeqCst) || h.raw.trim().is_empty() {
+            return Some(h);
+        }
+        let speakers = st.db.lock().unwrap().speakers();
+        let speaker = h.embedding.as_ref().and_then(|e| match_speaker(&speakers, e)).map(|(s, _)| s);
+        let (dict, _cmd, working, style, use_llm) = cleanup_plan(&st, &settings, &h.raw, speaker.as_ref(), &target.app_key);
+        if use_llm {
+            let fixes: Vec<(String, String)> = speaker.as_ref().map(|s| s.corrections.clone()).unwrap_or_default();
+            let req = crate::llm::Request { text: &working, style, app: &target.app, vocab: &dict.vocab, fixes: &fixes };
+            st.llm.cleanup_with(&req, cancel).ok()?;
+        }
+        Some(h)
+    })
+}
+
 pub fn start(app: &AppHandle) {
     // The press time, not when the mic and focus lookup are ready: looking up
     // the focused field can take a while (UI Automation into Halo's own
@@ -254,6 +326,21 @@ pub fn start(app: &AppHandle) {
             return;
         }
     };
+    let capture_ms = pressed_at.elapsed().as_secs_f64() * 1000.0;
+    if debug_keys() {
+        eprintln!("[halo] timing press->capture started {capture_ms:.1} ms (stream reused: {}, pre-roll {} samples)", rec.reused, rec.pre_roll);
+    }
+    // A press after a long idle: re-warm the models while the user talks.
+    let idle = LAST_DONE.lock().unwrap().map(|t| t.elapsed() > REWARM_AFTER).unwrap_or(false);
+    if idle && !fake {
+        let (stt, llm) = (st.stt.clone(), st.llm.clone());
+        std::thread::spawn(move || {
+            if stt.is_loaded() {
+                let _ = stt.warm();
+            }
+            llm.rewarm();
+        });
+    }
     let focus = platform::focus_info();
     let mut target = field::classify(&focus, false);
     if !settings.layers.smart_insert {
@@ -262,7 +349,9 @@ pub fn start(app: &AppHandle) {
     let stop = Arc::new(AtomicBool::new(false));
     let live = rec.live.clone();
     let live_speaker = Arc::new(Mutex::new(None));
-    *st.session.lock().unwrap() = Some(Session { rec, started: pressed_at, stop: stop.clone(), target: target.clone(), latched: false, live_speaker: live_speaker.clone() });
+    let tachys = Tachys::new(live.clone(), st.vad_model.as_deref(), spec_runner(app, target.clone(), settings.clone()), !fake && tachys_on());
+    tachys.watch();
+    *st.session.lock().unwrap() = Some(Session { rec, tachys: tachys.clone(), started: pressed_at, stop: stop.clone(), target: target.clone(), latched: false, live_speaker: live_speaker.clone() });
     platform::set_active(true);
     tray::set_listening(app, true);
     state(app, "listening", json!({ "target": target_json(&target), "latched": false }));
@@ -291,7 +380,8 @@ pub fn start(app: &AppHandle) {
             std::thread::sleep(Duration::from_millis(500));
             while !stop.load(Ordering::SeqCst) {
                 let secs = live.seconds();
-                if st.stt.is_loaded() {
+                // Stay out of the speculative pass's way (it needs the same model).
+                if st.stt.is_loaded() && !tachys.busy() {
                     let snap = live.snapshot_16k(12.0);
                     if let Some(t) = st.stt.try_transcribe(&snap) {
                         if !t.is_empty() && t != last_text && !stop.load(Ordering::SeqCst) {
@@ -332,6 +422,7 @@ pub fn cancel(app: &AppHandle) {
     tray::set_listening(app, false);
     if let Some(s) = sess {
         s.stop.store(true, Ordering::SeqCst);
+        s.tachys.abort();
         std::thread::spawn(move || {
             let _ = s.rec.stop();
         });
@@ -339,7 +430,13 @@ pub fn cancel(app: &AppHandle) {
     state(app, "idle", json!({ "cancelled": true }));
 }
 
+/// HALO_TACHYS=0 turns speculative transcription off (A/B runs).
+fn tachys_on() -> bool {
+    std::env::var("HALO_TACHYS").map(|v| v != "0").unwrap_or(true)
+}
+
 pub fn stop_and_process(app: &AppHandle) {
+    let released = Instant::now();
     let st = app.state::<AppState>();
     let Some(sess) = st.session.lock().unwrap().take() else { return };
     sess.stop.store(true, Ordering::SeqCst);
@@ -353,13 +450,17 @@ pub fn stop_and_process(app: &AppHandle) {
         let st = app.state::<AppState>();
         let live_spk = *sess.live_speaker.lock().unwrap();
         let target = sess.target.clone();
-        let res = match sess.rec.stop() {
-            Ok(samples) => process(&app, samples, duration_ms, target, live_spk),
+        let res = match sess.rec.stop_native() {
+            Ok((native, _rate)) => {
+                let (samples, heard, outcome) = sess.tachys.finish(&native);
+                process(&app, samples, heard, outcome, released, duration_ms, target, live_spk)
+            }
             Err(e) => Err(("Microphone error".to_string(), e)),
         };
         if let Err((reason, detail)) = res {
             error(&app, &reason, &detail, false);
         }
+        *LAST_DONE.lock().unwrap() = Some(Instant::now());
         st.busy.store(false, Ordering::SeqCst);
     });
 }
@@ -405,54 +506,62 @@ fn ms(t: Instant) -> u32 {
 
 type PResult = Result<(), (String, String)>;
 
-fn process(app: &AppHandle, samples: Vec<f32>, duration_ms: u32, start_target: Target, live_spk: Option<(i64, u8)>) -> PResult {
+#[allow(clippy::too_many_arguments)]
+fn process(
+    app: &AppHandle,
+    samples: Vec<f32>,
+    heard: Option<core::Heard>,
+    outcome: halo_engine::tachys::Outcome,
+    released: Instant,
+    duration_ms: u32,
+    start_target: Target,
+    live_spk: Option<(i64, u8)>,
+) -> PResult {
     let st = app.state::<AppState>();
     let settings = st.settings.lock().unwrap().clone();
     let t0 = Instant::now();
     let mut lat = Latency::default();
+    let hit = heard.is_some();
 
-    // 1. Speech -> text
+    // 1 + 2. Speech -> text, and who is talking (side by side; done already on a Tachys hit).
     stage(app, "transcribe", "active", None);
     let t = Instant::now();
-    let raw = match test_transcript() {
-        Some(t) => t.to_string(),
-        None => st.stt.transcribe(&samples).map_err(|e| ("Couldn't transcribe".to_string(), e))?,
+    let speakers = st.db.lock().unwrap().speakers();
+    let want_spk = test_transcript().is_none() && speaker_wanted(&st, &settings);
+    let h = match (test_transcript(), heard) {
+        (Some(t), _) => core::Heard { raw: t.to_string(), ..Default::default() },
+        (None, Some(h)) => h,
+        (None, None) => core::hear(&st.stt, if want_spk { Some(&*st.spk) } else { None }, &samples, true).map_err(|e| ("Couldn't transcribe".to_string(), e))?,
     };
-    lat.stt = Some(ms(t));
+    let raw = h.raw.clone();
+    let hear_ms = ms(t);
+    lat.stt = Some(if hit { 0 } else { h.stt_ms as u32 });
     stage(app, "transcribe", "done", lat.stt);
     if raw.trim().is_empty() {
         error(app, "Didn't catch that", "Hold the key a little longer and speak up", true);
         return Ok(());
     }
 
-    // 2. Who is talking
     let mut speaker: Option<Speaker> = None;
     let mut speaker_conf = 0u8;
-    let mut embedding: Option<Vec<f32>> = None;
-    let speakers = st.db.lock().unwrap().speakers();
-    if settings.layers.speaker && models::is_ready(&st.models_dir, &models::SPEAKER) && !speakers.is_empty() {
+    let embedding: Option<Vec<f32>> = h.embedding.clone();
+    if want_spk {
         stage(app, "speaker", "active", None);
         let t = Instant::now();
-        let tail = &samples[samples.len().saturating_sub(16_000 * 30)..];
-        if let Ok(Some(e)) = st.spk.embed(tail) {
-            let cents: Vec<Vec<f32>> = speakers.iter().map(|s| s.centroid.clone()).collect();
-            if let Some(m) = voice::best_match(&e, &cents) {
-                if m.confident {
-                    let mut s = speakers[m.index].clone();
-                    speaker_conf = m.confidence;
-                    if m.score >= voice::ADAPT {
-                        // Adapt: the profile slowly follows the voice it hears.
-                        s.centroid = voice::adapt(&s.centroid, &e, s.samples, 50);
-                        s.samples += 1;
-                    }
-                    s.learned_secs += duration_ms as f64 / 1000.0;
-                    st.db.lock().unwrap().update_speaker_voice(s.id, &s.centroid, s.samples, s.learned_secs, now_ms());
-                    speaker = Some(s);
+        if let Some(e) = &embedding {
+            if let Some((mut s, m)) = match_speaker(&speakers, e) {
+                speaker_conf = m.confidence;
+                if m.score >= voice::ADAPT {
+                    // Adapt: the profile slowly follows the voice it hears.
+                    s.centroid = voice::adapt(&s.centroid, e, s.samples, 50);
+                    s.samples += 1;
                 }
+                s.learned_secs += duration_ms as f64 / 1000.0;
+                st.db.lock().unwrap().update_speaker_voice(s.id, &s.centroid, s.samples, s.learned_secs, now_ms());
+                speaker = Some(s);
             }
-            embedding = Some(e);
         }
-        lat.speaker = Some(ms(t));
+        lat.speaker = Some((if hit { 0 } else { h.speaker_ms as u32 }) + ms(t));
         stage(app, "speaker", "done", lat.speaker);
     } else if let Some((id, conf)) = live_spk {
         speaker = speakers.iter().find(|s| s.id == id).cloned();
@@ -462,19 +571,14 @@ fn process(app: &AppHandle, samples: Vec<f32>, duration_ms: u32, start_target: T
     }
 
     // Voice commands + vocabulary (custom words and this speaker's learned fixes).
-    let dict = load_dict(&st, speaker.as_ref().map(|s| s.id));
-    let cmd = text::apply_voice_commands(&raw, &dict.commands);
-    let learned: HashMap<String, String> = speaker.as_ref().map(|s| s.corrections.iter().cloned().collect()).unwrap_or_default();
-    let (mut working, _vocab_fixes) = text::correct_vocabulary(&cmd.text, &dict.vocab, &learned);
-    let style = style_for(&settings, &start_target.app_key, speaker.as_ref());
+    let (dict, cmd, mut working, style, use_llm) = cleanup_plan(&st, &settings, &raw, speaker.as_ref(), &start_target.app_key);
 
-    // 3. Cleanup
+    // 3. Cleanup (the LLM only when the text needs it; the speculative pass may have done it already)
     let cleanup_on = settings.layers.cleanup && style != Style::Verbatim;
-    let llm_ready = models::is_ready(&st.models_dir, models::llm_for(&settings.llm_size));
     if cleanup_on && !working.trim().is_empty() {
         stage(app, "clean", "active", None);
         let t = Instant::now();
-        if llm_ready {
+        if use_llm {
             let fixes: Vec<(String, String)> = speaker.as_ref().map(|s| s.corrections.clone()).unwrap_or_default();
             let req = crate::llm::Request { text: &working, style, app: &start_target.app, vocab: &dict.vocab, fixes: &fixes };
             match st.llm.cleanup(&req) {
@@ -544,7 +648,13 @@ fn process(app: &AppHandle, samples: Vec<f32>, duration_ms: u32, start_target: T
         let _ = platform::copy_text(&final_text);
     }
     lat.insert = Some(ms(t));
-    lat.total = ms(t0);
+    lat.total = ms(released);
+    if debug_keys() {
+        eprintln!(
+            "[halo] timing release->text {} ms (tachys {}, waited {:.0} ms, passes {}, trimmed {:.2} s) vad {:.1} hear {} (stt {:.0}, speaker {:.0}) clean {:?} (llm {}) check {:?} insert {:?} process {} ms",
+            lat.total, if hit { "hit" } else { "miss" }, outcome.waited_ms, outcome.started, outcome.trimmed_secs, outcome.vad_ms, hear_ms, h.stt_ms, h.speaker_ms, lat.clean, use_llm, lat.check, lat.insert, ms(t0)
+        );
+    }
     stage(app, "insert", if inserted_ok { "done" } else { "failed" }, lat.insert);
 
     // History

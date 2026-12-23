@@ -474,6 +474,8 @@ if (Want "dict") {
     $vals = [regex]::Matches($all, 'page: obox value "(.*)"') | ForEach-Object { $_.Groups[1].Value }
     $last = if ($vals) { @($vals)[-1] } else { "" }
     Write-Host ("insert into Halo's box: downs {0} from [{1}], box now '{2}'" -f $s.Downs, $s.Src, $last)
+    # Timing lines (BENCHMARKS.md): release -> text with HALO_TEST_TRANSCRIPT (no mic or models), insert included.
+    [regex]::Matches($all, '\[halo\] timing [^\r\n]*') | ForEach-Object { Write-Host ("  " + $_.Value) }
     Check ($s.Downs -eq 1) "insert test: one dictation from one press (got $($s.Downs))"
     Check ($all -match '"phase":"inserted"') "insert test: pipeline reports the text inserted"
     Check ($last -match [regex]::Escape($phrase)) "dictation lands in Halo's own onboarding box (box: '$last')"

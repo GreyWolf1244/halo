@@ -3,6 +3,14 @@
 //! The fixed prompt prefix is evaluated once and its KV cache reused, so each
 //! dictation only pays for its own tokens. Guard rails reject "fixes" that add
 //! content or rewrite too much.
+//!
+//! Speed (v0.1.7): generation uses prompt-lookup decoding. A cleanup mostly
+//! copies its input, so the tokens that followed the current output in the
+//! prompt are proposed as a draft and checked in one batch; the greedy
+//! argmax still picks every token, so the answer is the same one plain greedy
+//! decoding gives (up to float noise between batch sizes, which CI tracks).
+//! Threads follow physical cores. Recent answers are remembered, so the
+//! release reuses what the speculative pass (tachys.rs) already computed.
 
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::context::LlamaContext;
@@ -14,8 +22,10 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use halo_core::text::{self, Style};
 use serde::Deserialize;
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
@@ -60,10 +70,35 @@ struct Session {
 }
 unsafe impl Send for Session {}
 
+/// How generation runs. `Opts::default()` is the fast path; `Opts::legacy()`
+/// is v0.1.6's (logical-core threads, one token per decode), kept for A/B runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Opts {
+    pub threads: i32,
+    /// Prompt-lookup draft length (0 = plain one-token-at-a-time greedy).
+    pub lookahead: usize,
+    /// Remember recent answers (speculative pass -> release).
+    pub memo: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts { threads: crate::physical_cores().clamp(2, 8) as i32, lookahead: 10, memo: true }
+    }
+}
+
+impl Opts {
+    pub fn legacy() -> Self {
+        Opts { threads: threads(), lookahead: 0, memo: false }
+    }
+}
+
 pub struct Llm {
     path: Mutex<PathBuf>,
     model: Mutex<Option<ModelPtr>>,
     session: Mutex<Option<Session>>,
+    opts: Mutex<Opts>,
+    memo: Mutex<VecDeque<(String, String)>>,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +155,26 @@ fn backend() -> Result<&'static LlamaBackend, String> {
 
 impl Llm {
     pub fn new(path: PathBuf) -> Self {
-        Llm { path: Mutex::new(path), model: Mutex::new(None), session: Mutex::new(None) }
+        Llm { path: Mutex::new(path), model: Mutex::new(None), session: Mutex::new(None), opts: Mutex::new(Opts::default()), memo: Mutex::new(VecDeque::new()) }
+    }
+
+    pub fn opts(&self) -> Opts {
+        *self.opts.lock().unwrap()
+    }
+
+    /// Forget remembered answers.
+    pub fn clear_memo(&self) {
+        self.memo.lock().unwrap().clear();
+    }
+
+    /// Change how generation runs (a new thread count rebuilds the context).
+    pub fn set_opts(&self, o: Opts) {
+        let mut cur = self.opts.lock().unwrap();
+        if cur.threads != o.threads {
+            *self.session.lock().unwrap() = None;
+        }
+        *cur = o;
+        self.memo.lock().unwrap().clear();
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -143,6 +197,7 @@ impl Llm {
     }
 
     pub fn unload(&self) {
+        self.memo.lock().unwrap().clear();
         let mut s = self.session.lock().unwrap();
         let mut m = self.model.lock().unwrap();
         *s = None; // context first: it borrows the model
@@ -168,14 +223,63 @@ impl Llm {
 
     pub fn warm_up(&self) -> Result<(), String> {
         let model = self.ensure_loaded()?;
+        let threads = self.opts().threads;
         let mut g = self.session.lock().map_err(|_| "LLM lock poisoned")?;
-        let sess = session(&mut g, model)?;
+        let sess = session(&mut g, model, threads)?;
         ensure_prefix(sess)
+    }
+
+    /// After a long idle: run one token through the model so its weights are
+    /// back in cache before the release needs them (skipped if it's busy).
+    pub fn rewarm(&self) {
+        let Ok(mut g) = self.session.try_lock() else { return };
+        let Some(sess) = g.as_mut() else { return };
+        if !sess.prefix_ready {
+            return;
+        }
+        let n = sess.prefix.len();
+        let tok = sess.prefix[n - 1];
+        let mut batch = LlamaBatch::new(1, 1);
+        if batch.add(tok, n as i32, &[0], true).is_ok() {
+            let _ = sess.ctx.decode(&mut batch);
+        }
+        let _ = sess.ctx.clear_kv_cache_seq(Some(0), Some(n as u32), None);
+    }
+
+    fn memo_key(r: &Request) -> String {
+        format!("{}\u{1}{}", request_prompt(r), r.vocab.join("\u{2}"))
     }
 
     /// Clean up `r.text`. Returns the original text when the model's answer
     /// fails the guard rails or can't be parsed.
     pub fn cleanup(&self, r: &Request) -> Result<String, String> {
+        self.cleanup_with(r, &AtomicBool::new(false))
+    }
+
+    /// `cleanup` that gives up (Err) as soon as `cancel` is set.
+    pub fn cleanup_with(&self, r: &Request, cancel: &AtomicBool) -> Result<String, String> {
+        let o = self.opts();
+        let key = if o.memo { Some(Self::memo_key(r)) } else { None };
+        if let Some(k) = &key {
+            if let Some((_, v)) = self.memo.lock().unwrap().iter().find(|(kk, _)| kk == k) {
+                return Ok(v.clone());
+            }
+        }
+        let out = self.cleanup_inner(r, o, cancel)?;
+        if let Some(k) = key {
+            let mut m = self.memo.lock().unwrap();
+            m.push_back((k, out.clone()));
+            while m.len() > 8 {
+                m.pop_front();
+            }
+        }
+        Ok(out)
+    }
+
+    fn cleanup_inner(&self, r: &Request, o: Opts, cancel: &AtomicBool) -> Result<String, String> {
+        if o.lookahead == 0 {
+            return self.cleanup_plain(r, o, cancel);
+        }
         let text = r.text.trim();
         if text::word_count(text) < 2 {
             return Ok(text.to_string());
@@ -183,7 +287,103 @@ impl Llm {
         let model = self.ensure_loaded()?;
         let vocab = model.vocab();
         let mut g = self.session.lock().map_err(|_| "LLM lock poisoned")?;
-        let sess = session(&mut g, model)?;
+        let sess = session(&mut g, model, o.threads)?;
+        ensure_prefix(sess)?;
+
+        let n_prefix = sess.prefix.len();
+        let req = vocab.tokenize(request_prompt(r).as_bytes(), false, true);
+        let text_tokens = vocab.tokenize(text.as_bytes(), false, false).len();
+        let max_new = (text_tokens * 3 / 2 + 24).clamp(32, 900);
+        let k = o.lookahead;
+        if n_prefix + req.len() + max_new + k + 8 > N_CTX as usize {
+            return Ok(text.to_string()); // too long for one pass; leave it
+        }
+        sess.ctx.clear_kv_cache_seq(Some(0), Some(n_prefix as u32), None).map_err(|e| e.to_string())?;
+        let mut batch = LlamaBatch::new(N_CTX as usize, 1);
+        let last = req.len().saturating_sub(1);
+        for (i, tok) in req.iter().enumerate() {
+            batch.add(*tok, (n_prefix + i) as i32, &[0], i == last).map_err(|e| e.to_string())?;
+        }
+        sess.ctx.decode(&mut batch).map_err(|e| format!("LLM decode: {e}"))?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+
+        // Draft source: everything in context (the request's text last, so it wins).
+        let mut ctx_toks: Vec<LlamaToken> = sess.prefix.clone();
+        ctx_toks.extend_from_slice(&req);
+        let mut gen: Vec<LlamaToken> = Vec::new();
+        let mut out: Vec<u8> = Vec::new();
+        let mut pos = (n_prefix + req.len()) as i32;
+        let mut parsed: Option<String> = None;
+        let mut tok = argmax(sess.ctx.get_logits_ith(batch.n_tokens() - 1));
+        'gen: while gen.len() < max_new {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("cancelled".into());
+            }
+            // `tok` is the model's next token: take it.
+            if vocab.is_eog(tok) {
+                break;
+            }
+            gen.push(tok);
+            out.extend(vocab.token_to_piece(tok, false, None));
+            if out.last() == Some(&b'}') {
+                if let Some(t) = parse(&out) {
+                    parsed = Some(t);
+                    break;
+                }
+            }
+            let draft = lookup_draft(&ctx_toks, &gen, k.min(max_new.saturating_sub(gen.len())));
+            batch.clear();
+            batch.add(tok, pos, &[0], true).map_err(|e| e.to_string())?;
+            for (i, d) in draft.iter().enumerate() {
+                batch.add(*d, pos + 1 + i as i32, &[0], true).map_err(|e| e.to_string())?;
+            }
+            sess.ctx.decode(&mut batch).map_err(|e| format!("LLM decode: {e}"))?;
+            pos += 1;
+            // Accept the draft while it is exactly what greedy would pick.
+            let mut next = argmax(sess.ctx.get_logits_ith(0));
+            let mut accepted = 0;
+            for (i, d) in draft.iter().enumerate() {
+                if *d != next {
+                    break;
+                }
+                accepted += 1;
+                if vocab.is_eog(*d) {
+                    break 'gen;
+                }
+                gen.push(*d);
+                out.extend(vocab.token_to_piece(*d, false, None));
+                pos += 1;
+                if out.last() == Some(&b'}') {
+                    if let Some(t) = parse(&out) {
+                        parsed = Some(t);
+                        break 'gen;
+                    }
+                }
+                next = argmax(sess.ctx.get_logits_ith(i as i32 + 1));
+            }
+            if accepted < draft.len() {
+                // Forget the rejected draft tokens' cache entries.
+                sess.ctx.clear_kv_cache_seq(Some(0), Some(pos as u32), None).map_err(|e| e.to_string())?;
+            }
+            tok = next;
+        }
+        let Some(cleaned) = parsed.or_else(|| parse(&out)) else { return Ok(text.to_string()) };
+        Ok(guard(text, &cleaned, r.style, r.vocab))
+    }
+
+    /// v0.1.6's generation loop, one token per decode (A/B baseline).
+    fn cleanup_plain(&self, r: &Request, o: Opts, cancel: &AtomicBool) -> Result<String, String> {
+
+        let text = r.text.trim();
+        if text::word_count(text) < 2 {
+            return Ok(text.to_string());
+        }
+        let model = self.ensure_loaded()?;
+        let vocab = model.vocab();
+        let mut g = self.session.lock().map_err(|_| "LLM lock poisoned")?;
+        let sess = session(&mut g, model, o.threads)?;
         ensure_prefix(sess)?;
 
         let n_prefix = sess.prefix.len();
@@ -206,6 +406,9 @@ impl Llm {
         let mut pos = (n_prefix + req.len()) as i32;
         let mut parsed: Option<String> = None;
         for _ in 0..max_new {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("cancelled".into());
+            }
             let tok = sampler.sample(&sess.ctx, batch.n_tokens() - 1);
             sampler.accept(tok);
             if vocab.is_eog(tok) {
@@ -228,9 +431,45 @@ impl Llm {
     }
 }
 
-fn session<'a>(slot: &'a mut Option<Session>, model: &'static LlamaModel) -> Result<&'a mut Session, String> {
+fn argmax(logits: &[f32]) -> LlamaToken {
+    let mut best = 0usize;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > logits[best] {
+            best = i;
+        }
+    }
+    LlamaToken(best as i32)
+}
+
+/// Prompt-lookup draft: find the latest place in the context where the last
+/// few generated tokens appear, and propose the tokens that followed there.
+fn lookup_draft(ctx: &[LlamaToken], gen: &[LlamaToken], k: usize) -> Vec<LlamaToken> {
+    if k == 0 {
+        return vec![];
+    }
+    for n in (1..=3usize).rev() {
+        if gen.len() < n {
+            continue;
+        }
+        let tail = &gen[gen.len() - n..];
+        if ctx.len() <= n {
+            continue;
+        }
+        for start in (0..ctx.len() - n).rev() {
+            if &ctx[start..start + n] == tail {
+                let from = start + n;
+                let to = (from + k).min(ctx.len());
+                if to > from {
+                    return ctx[from..to].to_vec();
+                }
+            }
+        }
+    }
+    vec![]
+}
+
+fn session<'a>(slot: &'a mut Option<Session>, model: &'static LlamaModel, t: i32) -> Result<&'a mut Session, String> {
     if slot.is_none() {
-        let t = threads();
         let cparams = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(N_CTX)).with_n_batch(N_CTX).with_n_threads(t).with_n_threads_batch(t);
         let ctx = model.new_context(backend()?, cparams).map_err(|e| format!("LLM context: {e}"))?;
         let prefix = model.vocab().tokenize(prefix_prompt().as_bytes(), false, true);

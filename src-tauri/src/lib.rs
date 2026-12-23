@@ -1,16 +1,16 @@
-mod audio;
+pub use halo_engine::audio;
 mod commands;
 mod db;
 #[cfg(target_os = "linux")]
 mod focus;
-mod llm;
+pub use halo_engine::llm;
 mod models;
 mod overlay;
 mod pipeline;
 mod platform;
 mod settings;
-mod speaker;
-mod stt;
+pub use halo_engine::speaker;
+pub use halo_engine::stt;
 mod tray;
 
 use std::path::PathBuf;
@@ -28,6 +28,8 @@ pub struct Enroll {
 pub struct AppState {
     pub data_dir: PathBuf,
     pub models_dir: PathBuf,
+    /// Silero VAD (bundled, written next to the models): the canonical quiet tail and Tachys.
+    pub vad_model: Option<PathBuf>,
     pub audio_dir: PathBuf,
     pub settings_path: PathBuf,
     pub settings: Mutex<settings::Settings>,
@@ -94,26 +96,41 @@ pub fn toggle_pause(app: &AppHandle) -> bool {
     paused
 }
 
-/// Load whatever models are on disk in the background so the first dictation is quick.
+/// Load whatever models are on disk in the background so the first dictation
+/// is quick: all three side by side (v0.1.6 loaded them one after another),
+/// with a warm-up decode for the speech model and the LLM's fixed prompt
+/// evaluated. A dictation started meanwhile records at once and its release
+/// waits only for what it needs.
 pub fn warm(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let st = app.state::<AppState>();
-        if models::is_ready(&st.models_dir, &models::STT) {
-            if let Err(e) = st.stt.ensure_loaded() {
-                eprintln!("[halo] stt warm-up: {e}");
-            }
-        }
-        if models::is_ready(&st.models_dir, &models::SPEAKER) {
-            let _ = st.spk.ensure_loaded();
-        }
         let size = st.settings.lock().unwrap().llm_size.clone();
         let cleanup_on = st.settings.lock().unwrap().layers.cleanup;
-        if cleanup_on && models::is_ready(&st.models_dir, models::llm_for(&size)) {
-            if let Err(e) = st.llm.warm_up() {
-                eprintln!("[halo] llm warm-up: {e}");
+        let (stt_ok, spk_ok) = (models::is_ready(&st.models_dir, &models::STT), models::is_ready(&st.models_dir, &models::SPEAKER));
+        let llm_ok = cleanup_on && models::is_ready(&st.models_dir, models::llm_for(&size));
+        let (stt, spk, llm) = (st.stt.clone(), st.spk.clone(), st.llm.clone());
+        std::thread::scope(|sc| {
+            if stt_ok {
+                sc.spawn(|| {
+                    if let Err(e) = stt.warm() {
+                        eprintln!("[halo] stt warm-up: {e}");
+                    }
+                });
             }
-        }
+            if spk_ok {
+                sc.spawn(|| {
+                    let _ = spk.ensure_loaded();
+                });
+            }
+            if llm_ok {
+                sc.spawn(|| {
+                    if let Err(e) = llm.warm_up() {
+                        eprintln!("[halo] llm warm-up: {e}");
+                    }
+                });
+            }
+        });
         let _ = app.emit("halo://models-changed", ());
     });
 }
@@ -149,10 +166,11 @@ pub fn run() {
             let db = db::Db::open(&base.join("halo.db")).map_err(|e| format!("Couldn't open the history database: {e}"))?;
             let llm_path = models::dest_path(&models_dir, models::llm_for(&settings.llm_size));
             let state = AppState {
-                stt: Arc::new(stt::Stt::new(&models_dir)),
-                spk: Arc::new(speaker::SpeakerId::new(&models_dir)),
+                stt: Arc::new(stt::Stt::new(&models::dest_path(&models_dir, &models::STT))),
+                spk: Arc::new(speaker::SpeakerId::new(&models::dest_path(&models_dir, &models::SPEAKER))),
                 llm: Arc::new(llm::Llm::new(llm_path)),
                 data_dir: base.clone(),
+                vad_model: halo_engine::vad::model_path(&models_dir).map_err(|e| eprintln!("[halo] vad model: {e}")).ok(),
                 models_dir,
                 audio_dir,
                 settings_path,

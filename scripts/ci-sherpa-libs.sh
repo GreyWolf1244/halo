@@ -11,14 +11,17 @@
 # the libs: "could not find native static library `sherpa-onnx-c-api`".
 # The env var also triggers rerun-if-env-changed, so the build script re-runs.
 #
-# Usage: scripts/ci-sherpa-libs.sh <archive-suffix>
+# Usage: scripts/ci-sherpa-libs.sh <archive-suffix> [manifest]
 #   linux-x64-static-lib | win-x64-static-MT-Release-lib
+#   manifest defaults to src-tauri/Cargo.toml (the bench job passes crates/halo-engine/Cargo.toml)
 set -euo pipefail
 suffix="$1"
+manifest="${2:-src-tauri/Cargo.toml}"
+lock="$(dirname "$manifest")/Cargo.lock"
 # The version cargo resolves for this build (src-tauri/Cargo.lock is not committed,
 # so resolve it here; the build then uses this lockfile).
-[ -f src-tauri/Cargo.lock ] || cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
-pkgid="$(cargo pkgid --manifest-path src-tauri/Cargo.toml sherpa-onnx-sys)"
+[ -f "$lock" ] || cargo generate-lockfile --manifest-path "$manifest"
+pkgid="$(cargo pkgid --manifest-path "$manifest" sherpa-onnx-sys)"
 version="${pkgid##*[@#]}"
 echo "sherpa-onnx-sys $version ($pkgid)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || { echo "could not read the sherpa-onnx-sys version" >&2; exit 1; }

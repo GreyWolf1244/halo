@@ -1,0 +1,15 @@
+# Dictation-style transcripts (as Parakeet writes them) and what a good cleanup gives.
+# Used by halo-bench to time the cleanup stage on realistic input and to score cleanup quality (WER vs expected).
+# input<TAB>expected
+Um, so I think we should, uh, meet at the library at four.	So I think we should meet at the library at four.
+Hey can you can you send me the the notes from today's practice?	Hey, can you send me the notes from today's practice?
+The robot drives forward twenty four inches and then, uh, turns left.	The robot drives forward 24 inches and then turns left.
+I'll be there at six, no wait, at seven.	I'll be there at seven.
+Yeah, I mean, like, it was pretty good, you know.	Yeah, it was pretty good.
+Our autonomous routine starts by turning ninety degrees toward the goal.	Our autonomous routine starts by turning ninety degrees toward the goal.
+Thanks for the help today. See you on Tuesday.	Thanks for the help today. See you on Tuesday.
+So the, the intake keeps jamming when we, um, run it backwards.	So the intake keeps jamming when we run it backwards.
+Can you pick up milk on the way home?	Can you pick up milk on the way home?
+I need to finish my history essay before, uh, before Friday.	I need to finish my history essay before Friday.
+We won the qualification match, but we lost in the semifinals.	We won the qualification match, but we lost in the semifinals.
+Okay, so, um, the plan is to test the new code on Thursday after robotics.	Okay, so the plan is to test the new code on Thursday after robotics.

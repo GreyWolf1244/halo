@@ -70,13 +70,24 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then lscpu | head -20; else powershell -c "Get-CimInstance Win32_Processor | Select Name,NumberOfCores,NumberOfLogicalProcessors | Format-List"; fi
 
+      - name: First press after launch (fresh process each, v0.1.6 path and v0.1.7 path alternating)
+        shell: bash
+        run: |
+          mkdir -p bench-out
+          for i in 1 2 3; do
+            for m in legacy new; do
+              crates/halo-engine/target/release/halo-bench cold --mode $m --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${RUNNER_OS}-cold-$m-$i.json"
+            done
+          done
+
       - name: Run the timing probe + accuracy guard
         shell: bash
         run: |
           mkdir -p bench-out
-          crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --llm-alt bench-models/qwen2.5-0.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${RUNNER_OS}.json" --label "${GITHUB_SHA::7}"
+          crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --llm-alt bench-models/qwen2.5-0.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${RUNNER_OS}.json" --label "${GITHUB_SHA::7}" $( [ -f bench/baseline.json ] && echo --baseline bench/baseline.json )
 
       - name: Microphone probe (separate process; runners may have no audio device)
+        if: always()
         continue-on-error: true
         shell: bash
         run: crates/halo-engine/target/release/halo-bench mic "bench-out/${RUNNER_OS}-mic.json"

@@ -76,6 +76,16 @@ jobs:
           mkdir -p bench-out
           crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --llm-alt bench-models/qwen2.5-0.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${RUNNER_OS}.json" --label "${GITHUB_SHA::7}"
 
+      - name: Microphone probe (separate process; runners may have no audio device)
+        continue-on-error: true
+        shell: bash
+        run: crates/halo-engine/target/release/halo-bench mic "bench-out/${RUNNER_OS}-mic.json"
+
+      - name: Results
+        if: always()
+        shell: bash
+        run: for f in bench-out/*.json; do echo "== $f"; python3 -c "import json,sys; d=json.load(open(sys.argv[1])); [d.get('accuracy',{}).pop(k,None) for k in ['clips']]; print(json.dumps(d, indent=1)[:20000])" "$f" || cat "$f"; done
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:

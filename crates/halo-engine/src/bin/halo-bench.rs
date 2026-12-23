@@ -285,6 +285,14 @@ fn feed(live: &audio::Live, native: &[f32]) {
 // ------------------------------------------------------------------ main
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("mic") {
+        // Separate process: a machine with no audio device can crash in the driver.
+        let out = std::env::args().nth(2).unwrap_or("mic.json".into());
+        let v = mic_probe();
+        eprintln!("[bench] mic {v}");
+        std::fs::write(out, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        return;
+    }
     let a = args();
     let clips = load_clips(&a.bench);
     let cleanup_set = load_cleanup(&a.bench);
@@ -387,11 +395,9 @@ fn main() {
     }
     out["cleanup_text"] = Value::Object(cl);
 
-    // 6. Microphone: press -> capture started on the default input, if any.
-    out["mic"] = mic_probe();
-
     std::fs::write(&a.out, serde_json::to_string_pretty(&out).unwrap()).unwrap();
     eprintln!("[bench] wrote {}", a.out.display());
+    std::process::exit(0); // skip model teardown
 }
 
 fn mic_probe() -> Value {

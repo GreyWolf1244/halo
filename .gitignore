@@ -5,3 +5,4 @@ src-tauri/gen/schemas/
 target/
 .DS_Store
 *.part
+crates/halo-engine/Cargo.lock

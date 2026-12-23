@@ -1,0 +1,83 @@
+name: bench
+
+# Dictation timing probe + accuracy guard (crates/halo-engine/src/bin/halo-bench.rs).
+# Numbers are GitHub runner numbers, not real hardware: see BENCHMARKS.md.
+on:
+  push:
+    branches: [main, "bench-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./crates/halo-engine -> target
+          key: halo-bench1
+
+      - name: Linux build deps + a PulseAudio null source (so the mic probe has a default input)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libasound2-plugins cmake clang libclang-dev pulseaudio
+          pulseaudio --start --exit-idle-time=-1 || true
+          pactl load-module module-null-sink sink_name=halo_null || true
+          pactl set-default-source halo_null.monitor || true
+          scripts/ci-sherpa-libs.sh linux-x64-static-lib crates/halo-engine/Cargo.toml
+
+      - name: Windows build env (libclang for bindgen, static CRT for llama.cpp)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+          echo "LLAMA_STATIC_CRT=1" >> "$GITHUB_ENV"
+          echo "CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+          scripts/ci-sherpa-libs.sh win-x64-static-MT-Release-lib crates/halo-engine/Cargo.toml
+
+      - uses: actions/cache@v4
+        with:
+          path: bench-models
+          key: bench-models-1
+
+      - name: Models (Parakeet, ERes2Net, Qwen 2.5 0.5B + 1.5B)
+        shell: bash
+        run: scripts/ci-bench-models.sh bench-models
+
+      - name: Build halo-bench
+        shell: bash
+        run: cargo build --release --manifest-path crates/halo-engine/Cargo.toml --bin halo-bench
+
+      - name: CPU
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then lscpu | head -20; else powershell -c "Get-CimInstance Win32_Processor | Select Name,NumberOfCores,NumberOfLogicalProcessors | Format-List"; fi
+
+      - name: Run the timing probe + accuracy guard
+        shell: bash
+        run: |
+          mkdir -p bench-out
+          crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --llm-alt bench-models/qwen2.5-0.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${RUNNER_OS}.json" --label "${GITHUB_SHA::7}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ runner.os }}
+          path: bench-out/

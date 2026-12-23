@@ -1,0 +1,4 @@
+{
+  "note": "Accuracy guard baseline: word error rate of v0.1.6's release path on bench/librispeech (40 clips, 673 words), Qwen 2.5 1.5B cleanup, measured on GitHub runners by halo-bench at bench-baseline 0a67383 (run 51261262892, Dec 23 2026). halo-bench fails when v0.1.7's WER is more than 0.5 points above this.",
+  "wer_percent": { "linux": 4.90, "windows": 5.50 }
+}

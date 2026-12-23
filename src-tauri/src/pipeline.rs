@@ -378,10 +378,14 @@ pub fn start(app: &AppHandle) {
             let mut last_text = String::new();
             let mut last_spk = Instant::now() - Duration::from_secs(10);
             std::thread::sleep(Duration::from_millis(500));
+            let mut seen = 0;
             while !stop.load(Ordering::SeqCst) {
                 let secs = live.seconds();
-                // Stay out of the speculative pass's way (it needs the same model).
-                if st.stt.is_loaded() && !tachys.busy() {
+                // Only when something new was said, and never in the speculative pass's way (same model).
+                let ep = tachys.voice_epoch();
+                let fresh = ep != seen || !tachys.has_vad();
+                if st.stt.is_loaded() && !tachys.busy() && fresh {
+                    seen = ep;
                     let snap = live.snapshot_16k(12.0);
                     if let Some(t) = st.stt.try_transcribe(&snap) {
                         if !t.is_empty() && t != last_text && !stop.load(Ordering::SeqCst) {
@@ -390,7 +394,7 @@ pub fn start(app: &AppHandle) {
                         }
                     }
                 }
-                if speaker_on && secs >= 1.6 && last_spk.elapsed() > Duration::from_millis(2500) && st.spk.is_loaded() {
+                if speaker_on && secs >= 1.6 && last_spk.elapsed() > Duration::from_millis(2500) && st.spk.is_loaded() && !tachys.busy() {
                     last_spk = Instant::now();
                     let snap = live.snapshot_16k(6.0);
                     if let Some(e) = st.spk.try_embed(&snap) {

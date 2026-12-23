@@ -86,6 +86,15 @@ jobs:
           mkdir -p bench-out
           crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --llm-alt bench-models/qwen2.5-0.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${RUNNER_OS}.json" --label "${GITHUB_SHA::7}" $( [ -f bench/baseline.json ] && echo --baseline bench/baseline.json )
 
+      - name: Cleanup-stage grid (threads x prompt-lookup draft length), both model sizes
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          for m in qwen2.5-1.5b-instruct-q4_k_m.gguf qwen2.5-0.5b-instruct-q4_k_m.gguf; do
+            crates/halo-engine/target/release/halo-bench llm bench-models/$m bench 2>&1 | tee -a "bench-out/${RUNNER_OS}-llm-grid.txt"
+          done
+
       - name: Microphone probe (separate process; runners may have no audio device)
         if: always()
         continue-on-error: true

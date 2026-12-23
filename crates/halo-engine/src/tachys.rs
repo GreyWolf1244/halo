@@ -67,6 +67,8 @@ pub struct Tachys<T: Send + 'static> {
     inner: Mutex<Inner<T>>,
     stop: Arc<AtomicBool>,
     watcher: Mutex<Option<JoinHandle<()>>>,
+    /// Bumped whenever a new voiced window is heard.
+    epoch: std::sync::atomic::AtomicU64,
 }
 
 impl<T: Send + 'static> Tachys<T> {
@@ -75,7 +77,7 @@ impl<T: Send + 'static> Tachys<T> {
     /// the whole take is used, as before.
     pub fn new(live: Live, vad_model: Option<&Path>, runner: Runner<T>, speculate: bool) -> Arc<Self> {
         let vad = vad_model.and_then(|m| VadTracker::new(m, live.rate).map_err(|e| eprintln!("[halo] vad: {e}")).ok());
-        Arc::new(Tachys { live, runner, speculate, inner: Mutex::new(Inner { vad, consumed: 0, job: None, started: 0 }), stop: Arc::new(AtomicBool::new(false)), watcher: Mutex::new(None) })
+        Arc::new(Tachys { live, runner, speculate, inner: Mutex::new(Inner { vad, consumed: 0, job: None, started: 0 }), stop: Arc::new(AtomicBool::new(false)), watcher: Mutex::new(None), epoch: Default::default() })
     }
 
     /// Start the watcher (every 40 ms while the key is held).
@@ -91,6 +93,18 @@ impl<T: Send + 'static> Tachys<T> {
             })
             .ok();
         *self.watcher.lock().unwrap() = h;
+    }
+
+    /// Changes whenever new speech is heard. Live partials decode only when it
+    /// changed (nothing new to show otherwise), so they don't hold the speech
+    /// model just as a pause lets the speculative pass start.
+    pub fn voice_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// The voice detector loaded (without it the whole take is used and nothing runs ahead).
+    pub fn has_vad(&self) -> bool {
+        self.inner.lock().unwrap().vad.is_some()
     }
 
     /// A speculative pass is running (live partials stay out of its way).
@@ -117,6 +131,7 @@ impl<T: Send + 'static> Tachys<T> {
         let mut g = self.inner.lock().unwrap();
         let voiced = self.catch_up(&mut g);
         if voiced {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
             // They're talking again: whatever ran ahead is stale.
             if let Some(j) = &g.job {
                 j.cancel.store(true, Ordering::SeqCst);

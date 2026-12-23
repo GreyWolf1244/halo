@@ -36,6 +36,13 @@ use std::time::{Duration, Instant};
 
 const MIC_RATE: u32 = 48_000;
 
+/// Run the LLM on every take (to time Tachys with the LLM in the pass; LibriSpeech is clean read speech, so the gate skips it).
+static FORCE_LLM: AtomicBool = AtomicBool::new(false);
+
+fn wants_llm(t: &str) -> bool {
+    FORCE_LLM.load(Ordering::SeqCst) || text::needs_llm(t, Style::Casual)
+}
+
 struct Args {
     models: PathBuf,
     llm: PathBuf,
@@ -332,7 +339,7 @@ fn new_core(e: &Eng, samples: &[f32], heard: Option<core::Heard>, st: &mut Stage
     let (mut working, _) = text::correct_vocabulary(&cmd.text, &[], &HashMap::new());
     let style = Style::Casual;
     let t = Instant::now();
-    if text::needs_llm(&working, style) {
+    if wants_llm(&working) {
         let req = llm::Request { text: &working, style, app: "Notepad", vocab: &[], fixes: &[] };
         if let Ok(c) = e.llm.cleanup(&req) {
             working = c;
@@ -359,7 +366,7 @@ fn spec_runner(e: &Eng) -> tachys::Runner<core::Heard> {
         }
         let cmd = text::apply_voice_commands(&h.raw, &[]);
         let (working, _) = text::correct_vocabulary(&cmd.text, &[], &HashMap::new());
-        if text::needs_llm(&working, Style::Casual) {
+        if wants_llm(&working) {
             let req = llm::Request { text: &working, style: Style::Casual, app: "Notepad", vocab: &[], fixes: &[] };
             llm.cleanup_with(&req, cancel).ok()?;
         }
@@ -419,8 +426,11 @@ fn take_new(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate
         let tach = tach.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
+            let mut seen = 0;
             while !stop.load(Ordering::SeqCst) {
-                if stt.is_loaded() && !tach.busy() {
+                let ep = tach.voice_epoch();
+                if stt.is_loaded() && !tach.busy() && ep != seen {
+                    seen = ep;
                     let snap = live.snapshot_16k(12.0);
                     let _ = stt.try_transcribe(&snap);
                 }
@@ -489,6 +499,9 @@ fn main() {
         eprintln!("[bench] mic {v}");
         std::fs::write(out, serde_json::to_string_pretty(&v).unwrap()).unwrap();
         std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("llm") {
+        return llm_main();
     }
     let a = args();
     if a.cold {
@@ -612,6 +625,31 @@ fn main() {
         "mismatches": mismatches,
     });
 
+    // 2b. Same takes with the LLM forced on (what disfluent speech costs): Tachys on vs off.
+    FORCE_LLM.store(true, Ordering::SeqCst);
+    let nf = n.min(6);
+    let (mut f_on, mut f_off, mut f_on_np, mut f_stages) = (vec![], vec![], vec![], vec![]);
+    let mut f_mism = 0;
+    for (i, c) in clips.iter().take(nf).enumerate() {
+        let seed = 500 + i as u64;
+        let on = take_new(&new, &vadm, &c.audio, 1.0, seed, true, false);
+        let off = take_new(&new, &vadm, &c.audio, 1.0, seed, false, false);
+        let np = take_new(&new, &vadm, &c.audio, 0.0, seed, true, false);
+        eprintln!("[bench] take {} LLM forced: pause tachys on {:.0} ms (hit {}) / off {:.0} ms / no pause {:.0} ms", c.id, on.out.release_ms, on.outcome.hit, off.out.release_ms, np.out.release_ms);
+        if on.out.text != off.out.text {
+            f_mism += 1;
+        }
+        f_on.push(on.out.release_ms);
+        f_off.push(off.out.release_ms);
+        f_on_np.push(np.out.release_ms);
+        f_stages.push(off.out.stages);
+    }
+    FORCE_LLM.store(false, Ordering::SeqCst);
+    if f_mism > 0 {
+        fail.push(format!("Tachys on vs off (LLM forced) gave different text in {f_mism} takes"));
+    }
+    out["takes_llm_forced"] = json!({ "n": nf, "pause_1s_tachys_on": summary(&f_on), "pause_1s_tachys_off": summary(&f_off), "no_pause_tachys_on": summary(&f_on_np), "stages_off": stage_summary(&f_stages), "on_off_identical": f_mism == 0 });
+
     // 3. Press after idle (each path idles on its own).
     let mut idle = serde_json::Map::new();
     for m in ["legacy", "new"] {
@@ -641,7 +679,7 @@ fn main() {
         let mut per = serde_json::Map::new();
         let mut agree = 0;
         let mut plain_outs: Vec<String> = vec![];
-        for variant in ["legacy", "lookahead", "lookahead+gate"] {
+        for variant in ["legacy", "new", "new+gate"] {
             let m = if variant == "legacy" { &m_old } else { &m_new };
             if alt.is_some() {
                 m.set_opts(if variant == "legacy" { llm::Opts::legacy() } else { llm::Opts { memo: false, ..llm::Opts::default() } });
@@ -654,7 +692,7 @@ fn main() {
             let mut outs = vec![];
             for (k, (inp, want)) in cleanup_set.iter().enumerate() {
                 let t = Instant::now();
-                let gate = variant != "lookahead+gate" || text::needs_llm(inp, Style::Casual);
+                let gate = variant != "new+gate" || text::needs_llm(inp, Style::Casual);
                 let mut w = inp.clone();
                 if gate {
                     ran += 1;
@@ -663,7 +701,7 @@ fn main() {
                 }
                 if variant == "legacy" {
                     plain_outs.push(w.clone());
-                } else if variant == "lookahead" && plain_outs.get(k) == Some(&w) {
+                } else if variant == "new" && plain_outs.get(k) == Some(&w) {
                     agree += 1;
                 }
                 w = text::strip_fillers(&w);
@@ -677,7 +715,7 @@ fn main() {
             eprintln!("[bench] cleanup {name} {variant}: p50 {:.0} p95 {:.0} ms, cleanup WER {:.1}%, LLM ran {ran}/{}", pct(&times, 50.0), pct(&times, 95.0), 100.0 * e_sum as f64 / n_sum as f64, cleanup_set.len());
             per.insert(variant.into(), json!({ "ms": summary(&times), "cleanup_wer_percent": round1(100.0 * e_sum as f64 / n_sum.max(1) as f64), "llm_ran": ran, "outputs": outs }));
         }
-        per.insert("lookahead_same_output_as_plain".into(), json!(format!("{agree}/{}", cleanup_set.len())));
+        per.insert("new_same_output_as_legacy".into(), json!(format!("{agree}/{}", cleanup_set.len())));
         cl.insert(name, Value::Object(per));
     }
     new.llm.set_opts(llm::Opts::default());
@@ -727,4 +765,39 @@ fn mic_probe(new: bool) -> Value {
     }
     audio::close_idle();
     json!({ "device": audio::default_device(), "error": err, "presses_reusing_open_stream": reused, "press_to_capture_started_ms": summary(&start), "press_to_first_new_audio_ms": summary(&first) })
+}
+
+/// halo-bench llm FILE BENCH_DIR: cleanup-stage grid (threads x draft length) with draft acceptance.
+fn llm_main() {
+    let v: Vec<String> = std::env::args().collect();
+    let path = PathBuf::from(&v[2]);
+    let set = load_cleanup(Path::new(&v[3]));
+    let m = llm::Llm::new(path);
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as i32;
+    let physical = halo_engine::physical_cores() as i32;
+    let mut base: Vec<String> = vec![];
+    for threads in [logical.min(8), physical.clamp(2, 8)] {
+        for k in [0usize, 4, 10] {
+            m.set_opts(llm::Opts { threads, lookahead: k, memo: false });
+            let _ = m.warm_up();
+            let _ = m.take_stats();
+            let mut times = vec![];
+            let mut same = 0;
+            for (i, (inp, _)) in set.iter().enumerate() {
+                let t = Instant::now();
+                let req = llm::Request { text: inp, style: Style::Casual, app: "Notepad", vocab: &[], fixes: &[] };
+                let o = m.cleanup(&req).unwrap_or_default();
+                times.push(ms(t));
+                if base.len() < set.len() {
+                    base.push(o.clone());
+                }
+                if base[i] == o {
+                    same += 1;
+                }
+            }
+            let (steps, drafted, acc) = m.take_stats();
+            eprintln!("[bench] llm threads {threads} lookahead {k}: p50 {:.0} p95 {:.0} ms, decode steps {steps}, drafted {drafted}, accepted {acc}, same as first {same}/{}", pct(&times, 50.0), pct(&times, 95.0), set.len());
+        }
+    }
+    std::process::exit(0);
 }

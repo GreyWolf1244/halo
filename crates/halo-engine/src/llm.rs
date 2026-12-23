@@ -4,13 +4,13 @@
 //! dictation only pays for its own tokens. Guard rails reject "fixes" that add
 //! content or rewrite too much.
 //!
-//! Speed (v0.1.7): generation uses prompt-lookup decoding. A cleanup mostly
-//! copies its input, so the tokens that followed the current output in the
-//! prompt are proposed as a draft and checked in one batch; the greedy
-//! argmax still picks every token, so the answer is the same one plain greedy
-//! decoding gives (up to float noise between batch sizes, which CI tracks).
-//! Threads follow physical cores. Recent answers are remembered, so the
-//! release reuses what the speculative pass (tachys.rs) already computed.
+//! Speed (v0.1.7): recent answers are remembered, so the release reuses what
+//! the speculative pass (tachys.rs) already computed, and the pipeline only
+//! calls the LLM when the text needs it (halo_core::text::needs_llm).
+//! Prompt-lookup decoding (draft the tokens that followed in the prompt,
+//! verify them in one batch) is implemented behind `Opts::lookahead` but off:
+//! on CPU a batch of k tokens costs about k single steps, so it measured
+//! slower (halo-bench `llm` grid, BENCHMARKS.md) even with ~60% of drafts accepted.
 
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::context::LlamaContext;
@@ -83,7 +83,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { threads: crate::physical_cores().clamp(2, 8) as i32, lookahead: 10, memo: true }
+        Opts { threads: default_threads(), lookahead: 0, memo: true }
     }
 }
 
@@ -99,11 +99,18 @@ pub struct Llm {
     session: Mutex<Option<Session>>,
     opts: Mutex<Opts>,
     memo: Mutex<VecDeque<(String, String)>>,
+    /// (decode steps, draft tokens proposed, draft tokens accepted) since the last `take_stats`.
+    stats: Mutex<(u64, u64, u64)>,
 }
 
 #[derive(Deserialize)]
 struct Out {
     text: String,
+}
+
+/// Generation threads: physical cores (llama.cpp's own advice), 2..8.
+pub fn default_threads() -> i32 {
+    crate::physical_cores().clamp(2, 8) as i32
 }
 
 fn threads() -> i32 {
@@ -155,11 +162,15 @@ fn backend() -> Result<&'static LlamaBackend, String> {
 
 impl Llm {
     pub fn new(path: PathBuf) -> Self {
-        Llm { path: Mutex::new(path), model: Mutex::new(None), session: Mutex::new(None), opts: Mutex::new(Opts::default()), memo: Mutex::new(VecDeque::new()) }
+        Llm { path: Mutex::new(path), model: Mutex::new(None), session: Mutex::new(None), opts: Mutex::new(Opts::default()), memo: Mutex::new(VecDeque::new()), stats: Mutex::new((0, 0, 0)) }
     }
 
     pub fn opts(&self) -> Opts {
         *self.opts.lock().unwrap()
+    }
+
+    pub fn take_stats(&self) -> (u64, u64, u64) {
+        std::mem::take(&mut *self.stats.lock().unwrap())
     }
 
     /// Forget remembered answers.
@@ -363,6 +374,12 @@ impl Llm {
                 }
                 next = argmax(sess.ctx.get_logits_ith(i as i32 + 1));
             }
+            {
+                let mut st = self.stats.lock().unwrap();
+                st.0 += 1;
+                st.1 += draft.len() as u64;
+                st.2 += accepted as u64;
+            }
             if accepted < draft.len() {
                 // Forget the rejected draft tokens' cache entries.
                 sess.ctx.clear_kv_cache_seq(Some(0), Some(pos as u32), None).map_err(|e| e.to_string())?;
@@ -411,6 +428,7 @@ impl Llm {
             }
             let tok = sampler.sample(&sess.ctx, batch.n_tokens() - 1);
             sampler.accept(tok);
+            self.stats.lock().unwrap().0 += 1;
             if vocab.is_eog(tok) {
                 break;
             }

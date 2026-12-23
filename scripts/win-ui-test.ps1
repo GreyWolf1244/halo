@@ -164,7 +164,7 @@ $script:launches = 0
 function Launch($extra = @{}) {
   Get-Process halo -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Milliseconds 500
-  foreach ($k in "HALO_NO_PAGE_KEYS", "HALO_TEST_TRANSCRIPT") { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+  foreach ($k in "HALO_NO_PAGE_KEYS", "HALO_TEST_TRANSCRIPT", "HALO_PILL_KEEP_LAYERED") { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
   $env:HALO_START_PAGE = "settings"
   $env:HALO_DEBUG_KEYS = "1"
   foreach ($k in $extra.Keys) { Set-Item "env:$k" $extra[$k] }

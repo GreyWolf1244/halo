@@ -37,14 +37,23 @@ pub fn init(_data_dir: &std::path::Path) {
     #[cfg(target_os = "linux")]
     {
         halo_linux::set_data_dir(_data_dir.to_path_buf());
-        if let Err(e) = halo_linux::desktop::install_launcher(
+        // App-menu entry (v0.1.9: every outcome logged, and kept in
+        // launcher.log in the data folder for diagnosing a missing entry).
+        let r = halo_linux::desktop::install_launcher(
             halo_linux::APP_ID,
             "Halo",
             "Hold a key, talk, and polished text appears where you type",
             include_bytes!("../icons/128x128@2x.png"),
-        ) {
-            eprintln!("[halo] launcher entry: {e}");
-        }
+        );
+        let line = format!(
+            "{} APPIMAGE={:?} XDG_DATA_HOME={:?} -> {:?}\n",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            std::env::var_os("APPIMAGE"),
+            std::env::var_os("XDG_DATA_HOME"),
+            r
+        );
+        eprint!("[halo] launcher entry: {line}");
+        let _ = std::fs::write(_data_dir.join("launcher.log"), line);
     }
 }
 

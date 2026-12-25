@@ -211,6 +211,11 @@ jobs:
       - name: Key recording on XFCE's window manager (xfwm4) - Settings > Change records keys with Halo's window in front or not, Esc cancels
         run: scripts/linux-keyrec-test.sh dist/*.AppImage screens
 
+      - name: App-menu entry on Xfce's menu (garcon, what the Xfce app search uses) - Halo found once after a double-click launch, after moving the AppImage, and no second entry next to a Gear Lever one
+        run: |
+          sudo apt-get install -y libgarcon-1-dev libgarcon-common desktop-file-utils gcc pkg-config
+          scripts/linux-menu-test.sh dist/*.AppImage screens
+
       - name: Smoke test on Wayland (headless sway, layer-shell pill)
         continue-on-error: true
         run: scripts/linux-smoke-wayland.sh dist/*.AppImage screens ubuntu

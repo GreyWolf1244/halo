@@ -6,6 +6,7 @@ import { installSpringEasings, setReducedMotion, spring } from './motion.js';
 import { icon, esc, toast, $, $$ } from './ui.js';
 import { attachDictKey } from './dictkey.js';
 import { isRecording } from './keyrec.js';
+import { renderNotice } from './uplink.js';
 
 const PAGES = ['Home', 'History', 'Stats', 'Speakers', 'Dictionary', 'Models', 'Settings'];
 const loaders = {
@@ -184,6 +185,9 @@ async function boot() {
     else setStatus('');
     ctx.current?.onEvent?.('state', s);
   });
+  // Uplink: the small "Incoming transmission" notice, and the Settings card.
+  on('halo://uplink', (u) => { renderNotice(u, call); ctx.current?.onEvent?.('uplink', u); });
+  call('uplink_status').then((u) => renderNotice(u, call)).catch(() => {});
   window.addEventListener('resize', () => moveNavBar(ctx.page));
 }
 boot();

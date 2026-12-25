@@ -62,6 +62,10 @@ pub struct Settings {
     /// means the same). X11: a solid pill that needs no transparency (applies
     /// at once). Wayland: also shows the pill through XWayland (next start).
     pub linux_pill_mode: String,
+    /// Uplink: check for updates at launch and every few hours (never installs on its own).
+    pub uplink_auto: bool,
+    /// Uplink: the version whose notice the user put off with "Later".
+    pub uplink_skip: String,
 }
 
 impl Default for Settings {
@@ -106,6 +110,8 @@ impl Default for Settings {
             user_name: String::new(),
             paused: false,
             linux_pill_mode: "auto".into(),
+            uplink_auto: true,
+            uplink_skip: String::new(),
         }
     }
 }

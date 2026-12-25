@@ -6,6 +6,7 @@ import { diffWords, diffSummary, computeStats, nearestEdge, pillRect, edgePos, f
 import { springCurve } from '../ui/js/motion.js';
 import { codeToVk, createKeyRecorder, attachKeyRecorder, MOD_CTRL, MOD_ALT } from '../ui/js/keyrec.js';
 import { createDictKey, attachDictKey } from '../ui/js/dictkey.js';
+import { uplinkView, noticeFor } from '../ui/js/uplink.js';
 
 let n = 0;
 const t = (name, fn) => { fn(); n++; console.log('ok -', name); };
@@ -232,6 +233,32 @@ t('the main window forwards the dictation key only where the backend asks (page_
   const src = readFileSync(new URL('../ui/js/app.js', import.meta.url), 'utf8');
   assert.ok(/if \(ctx\.info\?\.page_keys\)[\s\S]{0,400}attachDictKey\(window, document/.test(src));
   assert.ok(/call\('dictation_key', \{ action \}\)/.test(src));
+});
+
+t('Uplink wording and notice rules', () => {
+  const inc = { version: '0.1.9', notes: 'x' };
+  const base = { current: '0.1.8', supported: true, skipped: '', incoming: null, progress: null, error: null };
+  assert.equal(uplinkView({ ...base, phase: 'current' }).action, 'check');
+  assert.equal(uplinkView({ ...base, phase: 'incoming', incoming: inc }).line, 'Incoming transmission · Halo 0.1.9');
+  assert.equal(uplinkView({ ...base, phase: 'incoming', incoming: inc }).action, 'install');
+  assert.equal(uplinkView({ ...base, phase: 'receiving', incoming: inc, progress: 0.42 }).line, 'Receiving… 42%');
+  assert.equal(uplinkView({ ...base, phase: 'receiving', incoming: inc, progress: 0.42 }).action, null);
+  assert.match(uplinkView({ ...base, phase: 'waiting', incoming: inc }).line, /finish dictating/);
+  assert.match(uplinkView({ ...base, phase: 'received', incoming: inc }).line, /^Received/);
+  assert.equal(noticeFor({ ...base, phase: 'incoming', incoming: inc }, null), true);
+  assert.equal(noticeFor({ ...base, phase: 'incoming', incoming: inc, skipped: '0.1.9' }, null), false, 'Later hides it for that version');
+  assert.equal(noticeFor({ ...base, phase: 'incoming', incoming: inc }, '0.1.9'), false);
+  assert.equal(noticeFor({ ...base, phase: 'incoming', incoming: { version: '0.2.0' }, skipped: '0.1.9' }, null), true, 'a newer version shows again');
+  assert.equal(noticeFor({ ...base, phase: 'current' }, null), false);
+  assert.equal(noticeFor({ ...base, phase: 'incoming', incoming: inc, supported: false }, null), false);
+  // Settings has the card, the toggle and the button; the backend registers its commands.
+  const set = readFileSync(new URL('../ui/js/pages/settings.js', import.meta.url), 'utf8');
+  assert.ok(set.includes('Check uplink') && set.includes("tog('uplink_auto'") && set.includes('data-uplink="install"'));
+  const lib = readFileSync(new URL('../src-tauri/src/lib.rs', import.meta.url), 'utf8');
+  for (const c of ['uplink_status', 'uplink_check', 'uplink_install', 'uplink_later']) assert.ok(lib.includes(`uplink::${c}`), c);
+  // Never installs mid-take.
+  const up = readFileSync(new URL('../src-tauri/src/uplink.rs', import.meta.url), 'utf8');
+  assert.ok(/while dictating\(&app\)/.test(up));
 });
 
 console.log(`\n${n} UI test groups passed`);

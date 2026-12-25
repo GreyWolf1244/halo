@@ -1,5 +1,6 @@
 import { esc, seg, wireSegs, layoutSegs, tog, icon, confirmSheet, $, $$ } from '../ui.js';
 import { startRecording, stopRecording } from '../keyrec.js';
+import { uplinkView, DISH } from '../uplink.js';
 
 let ctxRef, elRef, testing = false;
 const ACCENTS = [['aurora', 'linear-gradient(135deg,#5ff5dc,#9b7bff)'], ['ocean', 'linear-gradient(135deg,#6fd6ff,#6f7dff)'], ['ember', 'linear-gradient(135deg,#ffcf6b,#ff6f91)'], ['mono', 'linear-gradient(135deg,#e9ebf8,#9aa1c4)']];
@@ -9,10 +10,24 @@ const appName = (k) => (KNOWN_APPS.find(([x]) => x === k) || [k, k])[1];
 
 const row = (t, d, ctl) => `<div class="set-row"><div class="t"><div style="font-weight:650">${t}</div>${d ? `<div class="d">${d}</div>` : ''}</div>${ctl}</div>`;
 
+function uplinkRows(up, info) {
+  if (!up) return row('Uplink', 'Not available in this build.', '');
+  const v = uplinkView(up);
+  const inc = up.phase === 'incoming' && up.incoming;
+  const btn = !up.supported ? '' : v.action === 'install' ? '<button class="btn sm" data-uplink="install">Install and restart</button>'
+    : `<button class="btn ghost sm" data-uplink="check" ${v.busy ? 'disabled' : ''}>Check uplink</button>`;
+  const status = `<span class="row" style="gap:8px;display:inline-flex;align-items:center"><span class="dot ${v.dot}"></span><span id="upline">${esc(v.line)}</span></span>`;
+  return `
+      ${row(`<span class="row" style="gap:8px;display:inline-flex;align-items:center"><span style="width:16px;height:16px;display:inline-grid;color:var(--a1)">${DISH}</span>Halo ${esc(up.current || info.version)}</span>`, up.supported ? status : 'Updates install when Halo runs from its installer or AppImage.', btn)}
+      ${v.pct != null ? `<div class="meter" style="margin:2px 0 12px"><i id="uppct" style="width:${v.pct}%"></i></div>` : ''}
+      ${inc && up.incoming.notes ? `<div class="up-notes">${esc(up.incoming.notes)}</div><div style="height:12px"></div>` : ''}
+      ${row('Check automatically', 'When Halo starts and every few hours. Nothing installs until you say so, and never in the middle of a dictation.', tog('uplink_auto', up.auto))}`;
+}
+
 export async function render(el, ctx) {
   ctxRef = ctx; elRef = el;
   const s = ctx.settings;
-  const [mics, info] = await Promise.all([ctx.call('mic_list'), ctx.call('app_info')]);
+  const [mics, info, up] = await Promise.all([ctx.call('mic_list'), ctx.call('app_info'), ctx.call('uplink_status').catch(() => null)]);
   const styles = Object.entries(s.app_styles || {});
   const linux = info.platform === 'linux';
   const os = info.os || {};
@@ -21,7 +36,7 @@ export async function render(el, ctx) {
     : portal ? `Your desktop keeps this shortcut. ${os.can_configure ? 'Press <b>Change</b> to pick another in its dialog.' : 'Change it in System Settings › Shortcuts (look for Halo).'}${os.releases_work === false ? ' Your desktop doesn\'t report letting go, so tap once to start and again to stop.' : ''}`
     : 'Press <b>Change</b>, then press the key (or combo) you want. Right Alt, Right Ctrl, F-keys and Caps Lock work well.';
   const linuxRows = !linux ? '' : `
-    <div class="card set-sec" style="--i:8"><span class="lbl">Linux</span>
+    <div class="card set-sec" style="--i:9"><span class="lbl">Linux</span>
       ${row('Session', `${esc(os.session === 'wayland' ? 'Wayland' : 'X11')}${os.desktop ? ' · ' + esc(os.desktop) : ''} · pill: ${esc(os.overlay_mode || '')}`, '')}
       ${portal ? row('Typing permission', os.input_ready ? 'Halo can press Ctrl+V for you.' : `Not allowed yet${os.input_error ? ` (${esc(os.input_error)})` : ''}. Until then Halo copies your words and you press Ctrl+V.`, os.input_ready ? '' : '<button class="btn sm" id="allow">Allow typing</button>') : ''}
       ${row('Compatibility pill', os.session === 'wayland' ? 'A solid pill shown through XWayland. Try this if the pill is hidden, in the wrong place or leaves marks. Applies next time Halo starts.' : 'A solid pill with no see-through edges. Try this if the pill flickers or leaves marks on screen.', tog('linux_pill_compat', s.linux_pill_mode === 'compat' || s.linux_pill_mode === 'xwayland'))}
@@ -70,7 +85,8 @@ export async function render(el, ctx) {
       ${row('Data folder', `<span class="selectable">${esc(info.data_dir)}</span>`, '')}
       ${row('Set up again', 'Run the welcome steps again.', '<button class="btn ghost sm" id="onb">Run setup</button>')}
       ${row('Quit Halo', 'Closing the window keeps Halo in the tray.', '<button class="btn ghost sm" id="quit">Quit</button>')}
-    </div>${linuxRows}</div>`;
+    </div>
+    <div class="card set-sec" style="--i:8" id="uplink"><span class="lbl">Updates · Uplink</span>${uplinkRows(up, info)}</div>${linuxRows}</div>`;
   wireSegs(el, async (name, v) => {
     await ctx.setSettings({ [name]: v });
     if (name === 'mode' || name === 'theme') setTimeout(() => render(el, ctx), 300);
@@ -100,6 +116,13 @@ export async function render(el, ctx) {
   $('#onb', el).addEventListener('click', async () => { const onb = await import('./onboarding.js'); onb.start(ctx, () => ctx.go('Home')); });
   $('#quit', el).addEventListener('click', () => ctx.call('app_quit'));
   el.onclick = async (e) => {
+    const ub = e.target.closest('[data-uplink]');
+    if (ub) {
+      ub.disabled = true;
+      if (ub.dataset.uplink === 'check') { await ctx.call('uplink_check').catch(() => {}); }
+      else { ctx.call('uplink_install').catch((err) => ctx.toast(String(err))); }
+      return;
+    }
     const rm = e.target.closest('[data-rmapp]');
     if (rm) { const m = { ...ctx.settings.app_styles }; delete m[rm.dataset.rmapp]; await ctx.setSettings({ app_styles: m }); return render(el, ctx); }
     const sw = e.target.closest('[data-accent]');
@@ -116,6 +139,14 @@ export async function render(el, ctx) {
 
 export function onEvent(name, p) {
   if (!elRef?.isConnected) return;
+  if (name === 'uplink') {
+    const card = $('#uplink', elRef);
+    if (!card) return;
+    // Progress ticks only move the bar; anything else redraws the card.
+    const v = uplinkView(p), bar = $('#uppct', card);
+    if (p.phase === 'receiving' && bar && v.pct != null) { bar.style.width = `${v.pct}%`; $('#upline', card).textContent = v.line; return; }
+    card.innerHTML = `<span class="lbl">Updates · Uplink</span>${uplinkRows(p, ctxRef.info || {})}`;
+  }
   if (name === 'level') { const l = $('#lvl', elRef); if (l) l.style.width = `${Math.round(Math.min(1, p) * 100)}%`; }
   if (name === 'hotkey') {
     stopRecording();

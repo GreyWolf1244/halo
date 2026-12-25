@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Halo",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "identifier": "app.halo.dictation",
   "build": {
     "frontendDist": "../ui"
@@ -21,7 +21,11 @@
         "visible": false,
         "center": true,
         "useHttpsScheme": true,
-        "windowEffects": { "effects": ["mica"] }
+        "windowEffects": {
+          "effects": [
+            "mica"
+          ]
+        }
       }
     ],
     "security": {
@@ -30,7 +34,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": [
+      "nsis",
+      "msi"
+    ],
     "category": "Productivity",
     "shortDescription": "Hold a key, talk, and polished text appears where you type",
     "longDescription": "Halo is on-device dictation for Windows: NVIDIA Parakeet speech recognition, speaker ID, a local LLM cleanup pass and a punctuation check, then smart insertion that knows search boxes from Google Docs. No accounts, no paid APIs, nothing leaves your PC.",
@@ -44,6 +51,18 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser"
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEEwNkRDRjQwNTQ3NjNGQTUKUldTbFAzWlVRTTl0b05hME9KZFNaWGhXbkR3cnlaRWd0bStvNm1qb2ZpWlFPNlcvUC8vMkF1K1oK",
+      "endpoints": [
+        "https://github.com/GreyWolf1244/halo/releases/download/uplink/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

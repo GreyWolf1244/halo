@@ -162,6 +162,15 @@ function simulateMeter(on) {
   meterTimer = setInterval(() => { t += 0.033; emit('halo://level', Math.max(0, 0.45 + 0.35 * Math.sin(t * 7) * Math.sin(t * 2.3) + (R() - 0.5) * 0.2)); }, 33);
 }
 
+let uplinkState = null;
+function uplinkMock() {
+  if (!uplinkState) {
+    const inc = typeof location !== 'undefined' && /uplink/.test(location.search);
+    uplinkState = { current: '0.1.8', phase: inc ? 'incoming' : 'current', incoming: inc ? { version: '0.1.9', notes: 'Faster cleanup on older laptops.\nFixes the pill on second monitors.', date: null } : null, progress: null, error: null, last_checked: Date.now(), supported: true };
+  }
+  return uplinkState;
+}
+
 const HANDLERS = {
   app_info: () => ({ version: '0.1.0', platform: 'windows', hotkey: 'Right Alt', hook_error: null, data_dir: 'C:\\Users\\Daniel\\AppData\\Roaming\\app.halo.dictation', models_dir: 'C:\\Users\\Daniel\\AppData\\Roaming\\app.halo.dictation\\models', compute: 'CPU', threads: 8 }),
   settings_get: () => ({ ...db.settings }),
@@ -183,6 +192,11 @@ const HANDLERS = {
   },
   pause_toggle: () => (db.settings.paused = !db.settings.paused),
   dictate_toggle: () => {},
+  // Uplink. `?uplink` in the page URL starts with an incoming transmission (design preview).
+  uplink_status: () => ({ ...uplinkMock(), auto: db.settings.uplink_auto !== false, skipped: db.settings.uplink_skip || '' }),
+  uplink_check: async () => { const u = uplinkMock(); u.phase = 'checking'; emit('halo://uplink', { ...u }); await new Promise((r) => setTimeout(r, 700)); u.phase = 'incoming'; u.incoming = { version: '0.1.9', notes: 'Faster cleanup on older laptops.\nFixes the pill on second monitors.', date: null }; u.last_checked = Date.now(); emit('halo://uplink', { ...u, auto: true, skipped: '' }); return { ...u, auto: true, skipped: '' }; },
+  uplink_install: async () => { const u = uplinkMock(); for (let p = 0; p <= 1; p += 0.2) { u.phase = 'receiving'; u.progress = p; emit('halo://uplink', { ...u, auto: true, skipped: '' }); await new Promise((r) => setTimeout(r, 300)); } u.phase = 'received'; u.progress = null; emit('halo://uplink', { ...u, auto: true, skipped: '' }); },
+  uplink_later: ({ version }) => { db.settings.uplink_skip = version; },
   home_data: () => {
     const today = localDay(Date.now());
     return { user_name: db.settings.user_name, today, stats: computeStats(rows(), today, 30, db.settings.typing_wpm), recent: db.history.slice(-5).reverse(), hotkey: db.settings.hotkey_label, mode: db.settings.mode, paused: db.settings.paused, layers: { stt: true, speaker: true, llm: true, layers: db.settings.layers, compute: 'CPU' }, latency: lastLatency() };

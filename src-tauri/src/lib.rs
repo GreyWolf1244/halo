@@ -12,6 +12,7 @@ mod settings;
 pub use halo_engine::speaker;
 pub use halo_engine::stt;
 mod tray;
+mod uplink;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -154,6 +155,7 @@ pub fn run() {
     platform::prepare();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app, None)))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .setup(|app| {
             let base = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("halo"));
@@ -191,6 +193,7 @@ pub fn run() {
             state.overlay.locked.store(settings.pill_locked, Ordering::SeqCst);
             prune(&state);
             app.manage(state);
+            app.manage(uplink::UplinkState::default());
             let handle = app.handle().clone();
 
             // Global hold-to-talk key.
@@ -244,6 +247,8 @@ pub fn run() {
             }
             overlay::start_hit_test(handle.clone());
             warm(&handle);
+            // Uplink: check for a new Halo shortly after launch, then every few hours.
+            uplink::start(&handle);
             // For screenshots / smoke tests: open a page once the UI is up.
             if let Ok(page) = std::env::var("HALO_START_PAGE") {
                 if !page.is_empty() {
@@ -318,6 +323,10 @@ pub fn run() {
             commands::overlay_frame,
             commands::overlay_save_pos,
             commands::dictate_toggle,
+            uplink::uplink_status,
+            uplink::uplink_check,
+            uplink::uplink_install,
+            uplink::uplink_later,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Halo");

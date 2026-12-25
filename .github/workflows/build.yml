@@ -26,6 +26,8 @@ jobs:
         run: cargo test --manifest-path crates/halo-core/Cargo.toml
       - name: UI logic tests
         run: node scripts/test-ui.mjs
+      - name: Uplink (in-app updates) - updater config, manifest build/verify and signature checks
+        run: node scripts/uplink-manifest.mjs self-test
       - name: Linux layer tests (key maps, portal hold/tap logic; X11 grab, XTest typing, paste and clipboard on a real X server)
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb
@@ -59,6 +61,8 @@ jobs:
                 "**Linux (x86_64, Manjaro/Arch, Fedora, Ubuntu 22.04+; KDE or GNOME, Wayland or X11)**: `Halo_*_amd64.AppImage`. In your file manager: right-click > Properties > Permissions > tick **Allow executing file as program**, then double-click it. On Wayland your desktop asks once to confirm Halo's shortcut and once to let Halo type for you.",
                 "",
                 "Voice models download inside the app on first run (about 1.6 GB with the default cleanup model).",
+                "",
+                "**Updates (Uplink)**: from 0.1.8 on, Halo updates itself: Settings > Updates > **Check uplink**, or tap **Install** on the *Incoming transmission* notice.",
               ].join("\n"),
             });
             return data.id;
@@ -103,11 +107,25 @@ jobs:
 
       - run: npm ci
 
+      - name: Uplink signing - without the key secret, build unsigned (no .sig files)
+        shell: bash
+        env:
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY not set: building without Uplink signatures"
+            node -e "const f='src-tauri/tauri.conf.json',fs=require('fs'),c=JSON.parse(fs.readFileSync(f));c.bundle.createUpdaterArtifacts=false;fs.writeFileSync(f,JSON.stringify(c,null,2))"
+          fi
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
+          # scripts/uplink-manifest.mjs writes the one manifest (all platforms) in the uplink job.
+          includeUpdaterJson: false
 
       - name: Windows UI test on the runner's desktop - pill shows; the pill drags and docks right then top while empty overlay stays click-through; Settings > Change records keys; the dictation key works with Halo or Notepad in front and inserts into Halo's own box
         shell: pwsh
@@ -127,6 +145,8 @@ jobs:
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/nsis/*.exe.sig
+            src-tauri/target/release/bundle/msi/*.msi.sig
           if-no-files-found: error
 
   build-linux:
@@ -166,6 +186,15 @@ jobs:
       - name: Repack (gtk-layer-shell in, libwayland out, fuse3-friendly runtime)
         run: scripts/linux-repack.sh "$(node -p 'require("./package.json").version')" dist
 
+      - name: Uplink signature for the shipped (repacked) AppImage
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then echo "::warning::no Uplink key: AppImage not signed"; exit 0; fi
+          npx tauri signer sign dist/*.AppImage
+          ls -la dist
+
       - name: Smoke test on Ubuntu 22.04 (launch headless, screenshot, check it drew)
         run: scripts/linux-smoke.sh dist/*.AppImage screens ubuntu
 
@@ -190,7 +219,9 @@ jobs:
         if: always()
         with:
           name: halo-linux-appimage
-          path: dist/*.AppImage
+          path: |
+            dist/*.AppImage
+            dist/*.AppImage.sig
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
@@ -207,10 +238,12 @@ jobs:
             const path = require('path');
             const release_id = Number("${{ needs.create-release.outputs.release_id }}");
             const { owner, repo } = context.repo;
-            const file = fs.readdirSync('dist').find((f) => f.endsWith('.AppImage'));
+            const files = fs.readdirSync('dist').filter((f) => f.endsWith('.AppImage') || f.endsWith('.AppImage.sig'));
             const assets = await github.paginate(github.rest.repos.listReleaseAssets, { owner, repo, release_id, per_page: 100 });
-            for (const a of assets.filter((a) => a.name === file)) await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: a.id });
-            await github.rest.repos.uploadReleaseAsset({ owner, repo, release_id, name: file, data: fs.readFileSync(path.join('dist', file)), headers: { 'content-type': 'application/octet-stream' } });
+            for (const file of files) {
+              for (const a of assets.filter((a) => a.name === file)) await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: a.id });
+              await github.rest.repos.uploadReleaseAsset({ owner, repo, release_id, name: file, data: fs.readFileSync(path.join('dist', file)), headers: { 'content-type': 'application/octet-stream' } });
+            }
 
   smoke-arch:
     # Closest thing to Manjaro on GitHub: run the same AppImage on Arch Linux.
@@ -245,3 +278,72 @@ jobs:
         with:
           script: |
             await github.rest.repos.updateRelease({ owner: context.repo.owner, repo: context.repo.repo, release_id: Number("${{ needs.create-release.outputs.release_id }}"), draft: false });
+
+  uplink:
+    # Uplink manifest: build latest.json from this run's signed installers and check every
+    # signature against the app's public key (every run). On a tag, after publish, also put it
+    # on the version release and on the fixed `uplink` release the app reads:
+    #   https://github.com/<repo>/releases/download/uplink/latest.json
+    needs: [create-release, build-windows, build-linux, publish]
+    if: ${{ !cancelled() && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: halo-windows-installers
+          path: art
+      - uses: actions/download-artifact@v4
+        with:
+          name: halo-linux-appimage
+          path: art
+      - name: Build and verify latest.json (signatures checked against the files)
+        id: m
+        run: |
+          mkdir -p up && find art -type f -exec cp {} up/ \;
+          ls -la up
+          if ! ls up/*.sig >/dev/null 2>&1; then echo "::warning::unsigned build (no TAURI_SIGNING_PRIVATE_KEY secret): no Uplink manifest"; echo "signed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          V=$(node -p 'require("./package.json").version')
+          node scripts/uplink-manifest.mjs build --version "$V" --dir up --repo "$GITHUB_REPOSITORY" --out up/latest.json
+          node scripts/uplink-manifest.mjs verify --manifest up/latest.json --dir up --version "$V"
+          cat up/latest.json
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.m.outputs.signed == 'true'
+        with:
+          name: halo-uplink-manifest
+          path: up/latest.json
+      - name: Publish the manifest (tag runs)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.m.outputs.signed == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const up = async (release_id, name, file) => {
+              const assets = await github.paginate(github.rest.repos.listReleaseAssets, { owner, repo, release_id, per_page: 100 });
+              for (const a of assets.filter((a) => a.name === name)) await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: a.id });
+              await github.rest.repos.uploadReleaseAsset({ owner, repo, release_id, name, data: fs.readFileSync(file), headers: { 'content-type': name.endsWith('.json') ? 'application/json' : 'application/octet-stream' } });
+            };
+            const rid = Number("${{ needs.create-release.outputs.release_id }}");
+            // .sig files on the version release too (tauri-action may already have put the Windows ones there).
+            for (const f of fs.readdirSync('up').filter((f) => f.endsWith('.sig'))) await up(rid, f, `up/${f}`);
+            await up(rid, 'latest.json', 'up/latest.json');
+            let fixed;
+            try { fixed = (await github.rest.repos.getReleaseByTag({ owner, repo, tag: 'uplink' })).data; }
+            catch {
+              fixed = (await github.rest.repos.createRelease({ owner, repo, tag_name: 'uplink', target_commitish: context.sha, name: 'Uplink manifest', prerelease: true,
+                body: 'Halo\'s update manifest (latest.json), read by the app at a fixed URL. Replaced on every release. Not an app release: download Halo from the version releases.' })).data;
+            }
+            await up(fixed.id, 'latest.json', 'up/latest.json');
+      - name: Check what the app will see (fixed URL, then a ranged GET of every download)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.m.outputs.signed == 'true'
+        run: |
+          sleep 10
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/uplink/latest.json" -o fixed.json
+          V=$(node -p 'require("./package.json").version')
+          node scripts/uplink-manifest.mjs verify --manifest fixed.json --version "$V"
+          for u in $(node -p 'Object.values(require("./fixed.json").platforms).map(p=>p.url).join(" ")') ; do
+            code=$(curl -s -L -r 0-1023 -o /dev/null -w '%{http_code}' "$u"); echo "$code $u"; [ "$code" = 206 ] || [ "$code" = 200 ]
+            code=$(curl -s -L -r 0-63 -o /dev/null -w '%{http_code}' "$u.sig"); echo "$code $u.sig"; [ "$code" = 206 ] || [ "$code" = 200 ]
+          done

@@ -18,12 +18,15 @@
     ]
   },
   "bundle": {
-    "targets": ["appimage"],
+    "targets": [
+      "appimage"
+    ],
     "longDescription": "Halo is on-device dictation: NVIDIA Parakeet speech recognition, speaker ID, a local LLM cleanup pass and a punctuation check, then smart insertion that knows search boxes from Google Docs. No accounts, no paid APIs, nothing leaves your computer.",
     "linux": {
       "appimage": {
         "bundleMediaFramework": false
       }
-    }
+    },
+    "createUpdaterArtifacts": false
   }
 }

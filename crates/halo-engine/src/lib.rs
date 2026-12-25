@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod core;
+pub mod hw;
 pub mod llm;
 pub mod speaker;
 pub mod stt;
@@ -10,6 +11,7 @@ pub mod tachys;
 pub mod vad;
 
 /// Physical CPU cores (hyper-threads not counted).
+/// (HALO_CORES overrides it, for weak-machine simulation.)
 pub fn physical_cores() -> usize {
-    num_cpus::get_physical().max(1)
+    hw::detect().physical
 }

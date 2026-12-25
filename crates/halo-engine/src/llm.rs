@@ -11,6 +11,14 @@
 //! verify them in one batch) is implemented behind `Opts::lookahead` but off:
 //! on CPU a batch of k tokens costs about k single steps, so it measured
 //! slower (halo-bench `llm` grid, BENCHMARKS.md) even with ~60% of drafts accepted.
+//!
+//! v0.1.8 (weak machines): the warm-up times the model (prompt and decode
+//! speed per token), so `estimate_ms` can tell before a call whether it fits
+//! a budget, and `cleanup_within` gives up on a call that runs past it (the
+//! caller inserts the rule-based text instead). Threads: every logical CPU
+//! (the speech models are idle when it runs). Prompt-lookup with a draft of
+//! 4 is on for models over ~700 MB (faster for 1.5B in the grid, slower for
+//! 0.5B). New-token cap: about the input's length (cleanup only shortens).
 
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::context::LlamaContext;
@@ -26,7 +34,8 @@ use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
 
@@ -70,6 +79,28 @@ struct Session {
 }
 unsafe impl Send for Session {}
 
+/// `Opts::lookahead` value meaning "4 for models over ~700 MB, else off".
+pub const LOOKAHEAD_AUTO: usize = usize::MAX;
+
+/// Speed measured at warm-up (ms per token).
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct Calib {
+    pub prompt_ms_per_token: f64,
+    pub decode_ms_per_token: f64,
+}
+
+/// What `cleanup_within` did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Within {
+    /// The model answered in time (or the answer was remembered).
+    Done(String),
+    /// Predicted to take longer than the budget; not started.
+    Skipped { estimate_ms: f64 },
+    /// Started but ran past the budget; cancelled.
+    TimedOut,
+    Failed(String),
+}
+
 /// How generation runs. `Opts::default()` is the fast path; `Opts::legacy()`
 /// is v0.1.6's (logical-core threads, one token per decode), kept for A/B runs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,17 +110,24 @@ pub struct Opts {
     pub lookahead: usize,
     /// Remember recent answers (speculative pass -> release).
     pub memo: bool,
+    /// v0.1.8's tight new-token cap (false: v0.1.7's 1.5x + 24).
+    pub tight_cap: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { threads: default_threads(), lookahead: 0, memo: true }
+        Opts { threads: default_threads(), lookahead: LOOKAHEAD_AUTO, memo: true, tight_cap: true }
     }
 }
 
 impl Opts {
     pub fn legacy() -> Self {
-        Opts { threads: threads(), lookahead: 0, memo: false }
+        Opts { threads: threads(), lookahead: 0, memo: false, tight_cap: false }
+    }
+
+    /// v0.1.7's release path (A/B baseline for v0.1.8).
+    pub fn v017() -> Self {
+        Opts { threads: v017_threads(), lookahead: 0, memo: true, tight_cap: false }
     }
 }
 
@@ -101,6 +139,10 @@ pub struct Llm {
     memo: Mutex<VecDeque<(String, String)>>,
     /// (decode steps, draft tokens proposed, draft tokens accepted) since the last `take_stats`.
     stats: Mutex<(u64, u64, u64)>,
+    calib: Mutex<Option<Calib>>,
+    /// Held for a whole cleanup call, so a second call for the same request
+    /// (the release after the speculative pass) waits and then finds the answer remembered.
+    run: Mutex<()>,
 }
 
 #[derive(Deserialize)]
@@ -108,8 +150,13 @@ struct Out {
     text: String,
 }
 
-/// Generation threads: physical cores (llama.cpp's own advice), 2..8.
+/// Generation threads: every logical CPU, 1..8 (see crate::hw::llm_threads).
 pub fn default_threads() -> i32 {
+    crate::hw::llm_threads()
+}
+
+/// v0.1.7's choice (physical cores, 2..8), for A/B runs.
+pub fn v017_threads() -> i32 {
     crate::physical_cores().clamp(2, 8) as i32
 }
 
@@ -162,7 +209,7 @@ fn backend() -> Result<&'static LlamaBackend, String> {
 
 impl Llm {
     pub fn new(path: PathBuf) -> Self {
-        Llm { path: Mutex::new(path), model: Mutex::new(None), session: Mutex::new(None), opts: Mutex::new(Opts::default()), memo: Mutex::new(VecDeque::new()), stats: Mutex::new((0, 0, 0)) }
+        Llm { path: Mutex::new(path), model: Mutex::new(None), session: Mutex::new(None), opts: Mutex::new(Opts::default()), memo: Mutex::new(VecDeque::new()), stats: Mutex::new((0, 0, 0)), calib: Mutex::new(None), run: Mutex::new(()) }
     }
 
     pub fn opts(&self) -> Opts {
@@ -183,6 +230,7 @@ impl Llm {
         let mut cur = self.opts.lock().unwrap();
         if cur.threads != o.threads {
             *self.session.lock().unwrap() = None;
+            *self.calib.lock().unwrap() = None;
         }
         *cur = o;
         self.memo.lock().unwrap().clear();
@@ -209,6 +257,7 @@ impl Llm {
 
     pub fn unload(&self) {
         self.memo.lock().unwrap().clear();
+        *self.calib.lock().unwrap() = None;
         let mut s = self.session.lock().unwrap();
         let mut m = self.model.lock().unwrap();
         *s = None; // context first: it borrows the model
@@ -237,7 +286,97 @@ impl Llm {
         let threads = self.opts().threads;
         let mut g = self.session.lock().map_err(|_| "LLM lock poisoned")?;
         let sess = session(&mut g, model, threads)?;
-        ensure_prefix(sess)
+        let n = sess.prefix.len();
+        let t = Instant::now();
+        let fresh = !sess.prefix_ready;
+        ensure_prefix(sess)?;
+        let prompt_ms = if fresh { Some(t.elapsed().as_secs_f64() * 1000.0 / n.max(1) as f64) } else { None };
+        drop(g);
+        if let Some(p) = prompt_ms {
+            if self.calib.lock().unwrap().is_none() {
+                self.calibrate(p);
+            }
+        }
+        Ok(())
+    }
+
+    /// One short timed cleanup at warm-up: decode speed per token.
+    fn calibrate(&self, prompt_ms_per_token: f64) {
+        let o = self.opts();
+        let req = Request { text: "um so I think we should uh meet at the the library at four", style: Style::Casual, app: "Notepad", vocab: &[], fixes: &[] };
+        let _ = self.take_stats();
+        let t = Instant::now();
+        let ok = self.cleanup_inner(&req, Opts { memo: false, ..o }, &AtomicBool::new(false)).is_ok();
+        let total = t.elapsed().as_secs_f64() * 1000.0;
+        let (steps, _, acc) = self.take_stats();
+        let toks = (steps + acc).max(1) as f64;
+        if ok {
+            let req_toks = 40.0; // the request part of the prompt for this sentence, about
+            let decode = ((total - req_toks * prompt_ms_per_token) / toks).max(prompt_ms_per_token);
+            *self.calib.lock().unwrap() = Some(Calib { prompt_ms_per_token, decode_ms_per_token: decode });
+        }
+    }
+
+    /// Speed measured at warm-up (None until the model has been warmed).
+    pub fn calib(&self) -> Option<Calib> {
+        *self.calib.lock().unwrap()
+    }
+
+    /// Predicted time for cleaning up `r` (None until calibrated).
+    pub fn estimate_ms(&self, r: &Request) -> Option<f64> {
+        let c = self.calib()?;
+        let words = text::word_count(r.text) as f64;
+        // ~1.35 tokens per English word; the request adds ~25 tokens of headers.
+        let req = words * 1.35 + 25.0 + r.vocab.len() as f64 * 2.0;
+        let out = words * 1.35 + 8.0;
+        let speedup = if self.lookahead_for(self.opts()) > 0 { 0.8 } else { 1.0 };
+        Some(req * c.prompt_ms_per_token + out * c.decode_ms_per_token * speedup)
+    }
+
+    /// Clean up `r`, but never hold the caller longer than `budget` (from now):
+    /// skip the call when the warm-up timing predicts it won't fit, and cancel
+    /// it when it runs past. `Within::Done` only for a real answer.
+    pub fn cleanup_within(self: &Arc<Self>, r: &Request, budget: Duration) -> Within {
+        let o = self.opts();
+        if o.memo {
+            let k = Self::memo_key(r);
+            if let Some((_, v)) = self.memo.lock().unwrap().iter().find(|(kk, _)| *kk == k) {
+                return Within::Done(v.clone());
+            }
+        }
+        if let Some(est) = self.estimate_ms(r) {
+            if est > budget.as_secs_f64() * 1000.0 {
+                return Within::Skipped { estimate_ms: est };
+            }
+        }
+        let (text_, app, vocab, fixes, style) = (r.text.to_string(), r.app.to_string(), r.vocab.to_vec(), r.fixes.to_vec(), r.style);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (me, c2) = (self.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let req = Request { text: &text_, style, app: &app, vocab: &vocab, fixes: &fixes };
+            let _ = tx.send(me.cleanup_with(&req, &c2));
+        });
+        match rx.recv_timeout(budget) {
+            Ok(Ok(t)) => Within::Done(t),
+            Ok(Err(e)) => Within::Failed(e),
+            Err(_) => {
+                cancel.store(true, Ordering::SeqCst);
+                Within::TimedOut
+            }
+        }
+    }
+
+    fn lookahead_for(&self, o: Opts) -> usize {
+        if o.lookahead != LOOKAHEAD_AUTO {
+            return o.lookahead;
+        }
+        let big = std::fs::metadata(self.path()).map(|m| m.len() > 700_000_000).unwrap_or(false);
+        if big {
+            4
+        } else {
+            0
+        }
     }
 
     /// After a long idle: run one token through the model so its weights are
@@ -271,6 +410,7 @@ impl Llm {
     pub fn cleanup_with(&self, r: &Request, cancel: &AtomicBool) -> Result<String, String> {
         let o = self.opts();
         let key = if o.memo { Some(Self::memo_key(r)) } else { None };
+        let _run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(k) = &key {
             if let Some((_, v)) = self.memo.lock().unwrap().iter().find(|(kk, _)| kk == k) {
                 return Ok(v.clone());
@@ -288,6 +428,7 @@ impl Llm {
     }
 
     fn cleanup_inner(&self, r: &Request, o: Opts, cancel: &AtomicBool) -> Result<String, String> {
+        let o = Opts { lookahead: self.lookahead_for(o), ..o };
         if o.lookahead == 0 {
             return self.cleanup_plain(r, o, cancel);
         }
@@ -304,7 +445,7 @@ impl Llm {
         let n_prefix = sess.prefix.len();
         let req = vocab.tokenize(request_prompt(r).as_bytes(), false, true);
         let text_tokens = vocab.tokenize(text.as_bytes(), false, false).len();
-        let max_new = (text_tokens * 3 / 2 + 24).clamp(32, 900);
+        let max_new = max_new_tokens(text_tokens, o.tight_cap);
         let k = o.lookahead;
         if n_prefix + req.len() + max_new + k + 8 > N_CTX as usize {
             return Ok(text.to_string()); // too long for one pass; leave it
@@ -406,7 +547,7 @@ impl Llm {
         let n_prefix = sess.prefix.len();
         let req = vocab.tokenize(request_prompt(r).as_bytes(), false, true);
         let text_tokens = vocab.tokenize(text.as_bytes(), false, false).len();
-        let max_new = (text_tokens * 3 / 2 + 24).clamp(32, 900);
+        let max_new = max_new_tokens(text_tokens, o.tight_cap);
         if n_prefix + req.len() + max_new + 8 > N_CTX as usize {
             return Ok(text.to_string()); // too long for one pass; leave it
         }
@@ -446,6 +587,17 @@ impl Llm {
         }
         let Some(cleaned) = parsed.or_else(|| parse(&out)) else { return Ok(text.to_string()) };
         Ok(guard(text, &cleaned, r.style, r.vocab))
+    }
+}
+
+/// New-token cap. Cleanup only shortens the text (the guard rejects more
+/// than ~3 added words), so the answer is the input plus the JSON wrapper.
+/// v0.1.7 allowed 1.5x + 24, which let a rambling answer run long on a slow CPU.
+fn max_new_tokens(text_tokens: usize, tight: bool) -> usize {
+    if tight {
+        (text_tokens * 5 / 4 + 16).clamp(24, 700)
+    } else {
+        (text_tokens * 3 / 2 + 24).clamp(32, 900)
     }
 }
 

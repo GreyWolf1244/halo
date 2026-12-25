@@ -54,6 +54,9 @@ pub struct Settings {
     pub layers: Layers,
     /// "0.5b" | "1.5b" | "3b"
     pub llm_size: String,
+    /// Speed / Balanced / Quality (v0.1.8): "auto" | "speed" | "balanced" | "quality".
+    /// Auto picks from the hardware check at launch (halo_engine::hw).
+    pub speed: String,
     pub auto_speaker: bool,
     pub onboarded: bool,
     pub user_name: String,
@@ -101,6 +104,7 @@ impl Default for Settings {
             restore_clipboard: true,
             layers: Layers::default(),
             llm_size: "1.5b".into(),
+            speed: "auto".into(),
             auto_speaker: true,
             onboarded: false,
             user_name: String::new(),
@@ -112,7 +116,18 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
-        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        match std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+            Some(s) => s,
+            None => {
+                // First run: a weak computer starts on the light cleanup model
+                // (smaller download; used if the user picks Balanced or Quality).
+                let mut s = Settings::default();
+                if halo_engine::hw::detect().static_tier() == halo_engine::hw::Tier::Low {
+                    s.llm_size = "0.5b".into();
+                }
+                s
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {

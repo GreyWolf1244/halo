@@ -13,7 +13,7 @@
 //! press after a long idle re-warms the models while the user talks.
 
 use crate::audio::{self, Recorder};
-use halo_engine::{core, tachys::Tachys};
+use halo_engine::{core, hw::Mode, tachys::Tachys};
 use crate::db::{Dictation, Latency, Speaker};
 use crate::{models, now_ms, tray, AppState};
 use halo_core::field::{self, FieldKind, InsertMethod, Target};
@@ -254,6 +254,19 @@ fn speaker_wanted(st: &AppState, settings: &crate::settings::Settings) -> bool {
     settings.layers.speaker && models::is_ready(&st.models_dir, &models::SPEAKER) && !st.db.lock().unwrap().speakers().is_empty()
 }
 
+/// Speaker ID at release, beside the speech model. Not on a 2-core machine
+/// (v0.1.8): there the two models would share the same cores and slow the
+/// speech model down, so the voice heard by the live chip while the key was
+/// held is used instead.
+fn speaker_at_release(st: &AppState, settings: &crate::settings::Settings) -> bool {
+    speaker_wanted(st, settings) && !halo_engine::hw::detect().low_core()
+}
+
+/// Speed / Balanced / Quality in effect ("auto" follows the hardware tier).
+pub fn speed_mode(st: &AppState, settings: &crate::settings::Settings) -> Mode {
+    Mode::resolve(&settings.speed, *st.tier.lock().unwrap())
+}
+
 /// The LLM request the release would make for this transcript, or None if the
 /// release wouldn't call the LLM. Shared by the speculative pass and `process`
 /// so both make the very same request (the LLM remembers its answer).
@@ -267,6 +280,7 @@ fn cleanup_plan(st: &AppState, settings: &crate::settings::Settings, raw: &str, 
     let llm_ready = models::is_ready(&st.models_dir, models::llm_for(&settings.llm_size));
     let fixes_from: Vec<String> = speaker.map(|s| s.corrections.iter().map(|(a, _)| a.clone()).collect()).unwrap_or_default();
     let use_llm = cleanup_on
+        && speed_mode(st, settings).llm()
         && llm_ready
         && !working.trim().is_empty()
         && (!fast_cleanup() || text::needs_llm(&working, style) || text::vocab_suspect(&working, &dict.vocab, &fixes_from));
@@ -284,7 +298,7 @@ fn spec_runner(app: &AppHandle, target: Target, settings: crate::settings::Setti
     let app = app.clone();
     Arc::new(move |input: &[f32], cancel: &AtomicBool| {
         let st = app.state::<AppState>();
-        let want_spk = speaker_wanted(&st, &settings);
+        let want_spk = speaker_at_release(&st, &settings);
         let h = core::hear(&st.stt, if want_spk { Some(&*st.spk) } else { None }, input, true).ok()?;
         if cancel.load(Ordering::SeqCst) || h.raw.trim().is_empty() {
             return Some(h);
@@ -373,6 +387,9 @@ pub fn start(app: &AppHandle) {
         let app = app.clone();
         let stop = stop.clone();
         let speaker_on = settings.layers.speaker && settings.auto_speaker;
+        // Weak machine: a shorter, less frequent preview, so a preview decode
+        // still running at release can't hold the release up for long.
+        let (preview_secs, preview_every) = halo_engine::hw::partials(*st.tier.lock().unwrap());
         std::thread::spawn(move || {
             let st = app.state::<AppState>();
             let mut last_text = String::new();
@@ -386,11 +403,11 @@ pub fn start(app: &AppHandle) {
                 let fresh = ep != seen || !tachys.has_vad();
                 if st.stt.is_loaded() && !tachys.busy() && fresh {
                     seen = ep;
-                    let snap = live.snapshot_16k(12.0);
+                    let snap = live.snapshot_16k(preview_secs);
                     if let Some(t) = st.stt.try_transcribe(&snap) {
                         if !t.is_empty() && t != last_text && !stop.load(Ordering::SeqCst) {
                             last_text = t.clone();
-                            emit(&app, "halo://partial", json!({ "text": t, "clipped": secs > 12.0 }));
+                            emit(&app, "halo://partial", json!({ "text": t, "clipped": secs > preview_secs }));
                         }
                     }
                 }
@@ -413,7 +430,7 @@ pub fn start(app: &AppHandle) {
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(650));
+                std::thread::sleep(Duration::from_millis(preview_every));
             }
         });
     }
@@ -531,7 +548,7 @@ fn process(
     stage(app, "transcribe", "active", None);
     let t = Instant::now();
     let speakers = st.db.lock().unwrap().speakers();
-    let want_spk = test_transcript().is_none() && speaker_wanted(&st, &settings);
+    let want_spk = test_transcript().is_none() && speaker_at_release(&st, &settings);
     let h = match (test_transcript(), heard) {
         (Some(t), _) => core::Heard { raw: t.to_string(), ..Default::default() },
         (None, Some(h)) => h,
@@ -585,9 +602,17 @@ fn process(
         if use_llm {
             let fixes: Vec<(String, String)> = speaker.as_ref().map(|s| s.corrections.clone()).unwrap_or_default();
             let req = crate::llm::Request { text: &working, style, app: &start_target.app, vocab: &dict.vocab, fixes: &fixes };
-            match st.llm.cleanup(&req) {
-                Ok(c) => working = c,
-                Err(e) => eprintln!("[halo] cleanup: {e}"),
+            match speed_mode(&st, &settings).llm_budget_ms() {
+                None => match st.llm.cleanup(&req) {
+                    Ok(c) => working = c,
+                    Err(e) => eprintln!("[halo] cleanup: {e}"),
+                },
+                // Balanced: never hold the text back more than ~1 s; past
+                // that the rule-based cleanup below is what goes in.
+                Some(b) => match st.llm.cleanup_within(&req, Duration::from_millis(b)) {
+                    halo_engine::llm::Within::Done(c) => working = c,
+                    other => eprintln!("[halo] cleanup: rule-based text used ({other:?})"),
+                },
             }
         }
         working = text::strip_fillers(&working);

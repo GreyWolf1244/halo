@@ -9,7 +9,15 @@ pub struct Stt {
     dir: PathBuf,
     rec: Mutex<Option<OfflineRecognizer>>,
     threads: std::sync::atomic::AtomicI32,
+    /// Silence added before and after the take (samples at 16 kHz).
+    pad: std::sync::atomic::AtomicUsize,
 }
+
+/// v0.1.8: 0.1 s of silence each side (v0.1.7 used 0.3 s). Less audio for the
+/// encoder on every decode; WER on the 40 bench clips was no worse (sandbox
+/// check: 0.74 % vs 0.89 %, speech model alone).
+pub const PAD: usize = 1_600;
+pub const PAD_V017: usize = 4_800;
 
 /// v0.1.6's choice: logical CPUs, at most 4.
 pub fn legacy_threads() -> i32 {
@@ -19,17 +27,32 @@ pub fn legacy_threads() -> i32 {
 /// Default: physical cores, at most 4 (hyper-threads share the same vector
 /// units, so onnxruntime gains nothing from them).
 pub fn default_threads() -> i32 {
-    crate::physical_cores().clamp(1, 4) as i32
+    crate::hw::stt_threads()
 }
 
 impl Stt {
     /// `dir`: the extracted Parakeet folder (encoder/decoder/joiner.int8.onnx, tokens.txt).
     pub fn new(dir: &Path) -> Self {
-        Stt { dir: dir.to_path_buf(), rec: Mutex::new(None), threads: std::sync::atomic::AtomicI32::new(default_threads()) }
+        Stt { dir: dir.to_path_buf(), rec: Mutex::new(None), threads: std::sync::atomic::AtomicI32::new(default_threads()), pad: std::sync::atomic::AtomicUsize::new(PAD) }
     }
 
     pub fn is_loaded(&self) -> bool {
         self.rec.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn set_pad(&self, n: usize) {
+        self.pad.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Time one warm decode of `secs` seconds of synthetic audio: the
+    /// speech model's real-time factor on this machine (for hw::Hw::tier).
+    pub fn measure_rtf(&self, secs: f32) -> Option<f64> {
+        self.ensure_loaded().ok()?;
+        let n = (16_000.0 * secs) as usize;
+        let probe: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.0721).sin() * 0.02) + if i % 7 == 0 { 0.01 } else { -0.004 }).collect();
+        let t = std::time::Instant::now();
+        self.transcribe(&probe).ok()?;
+        Some(t.elapsed().as_secs_f64() / secs as f64)
     }
 
     pub fn threads(&self) -> i32 {
@@ -86,7 +109,7 @@ impl Stt {
         self.ensure_loaded()?;
         let g = self.rec.lock().map_err(|_| "STT lock poisoned")?;
         let rec = g.as_ref().ok_or("Speech model not loaded")?;
-        let pad = vec![0.0f32; 4_800];
+        let pad = vec![0.0f32; self.pad.load(std::sync::atomic::Ordering::SeqCst)];
         let mut audio = Vec::with_capacity(samples.len() + pad.len() * 2);
         audio.extend_from_slice(&pad);
         audio.extend_from_slice(samples);

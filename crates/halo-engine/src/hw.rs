@@ -69,20 +69,26 @@ impl Hw {
         self.physical <= 2 && self.logical <= 2
     }
 
-    /// Tier after the warm-up timings: `stt_rtf` is speech-model seconds per
-    /// second of audio, `llm_ms_per_token` the cleanup model's decode speed.
-    pub fn tier(&self, stt_rtf: Option<f64>, llm_ms_per_token: Option<f64>) -> Tier {
+    /// Tier with timings: `stt_rtf` is speech-model seconds per second of
+    /// audio (real dictations; the warm-up decode scaled down as a first
+    /// guess), `llm_prompt_ms` the cleanup model's prompt cost per token at
+    /// warm-up. Thresholds from the CI runners (v0.1.8): a 2-core runner
+    /// measured RTF ~0.36 and ~26 ms/token, a 4-thread one ~0.28 and ~17.
+    pub fn tier(&self, stt_rtf: Option<f64>, llm_prompt_ms: Option<f64>) -> Tier {
         let mut t = self.static_tier();
-        // A slow speech model (worse than ~0.35x real time) or an LLM slower
-        // than ~60 ms per token (a 20-word cleanup > ~2 s) is a weak machine
-        // whatever the core count says.
-        if stt_rtf.map(|r| r > 0.35).unwrap_or(false) || llm_ms_per_token.map(|m| m > 60.0).unwrap_or(false) {
+        if stt_rtf.map(|r| r > 0.4).unwrap_or(false) || llm_prompt_ms.map(|m| m > 24.0).unwrap_or(false) {
             t = Tier::Low;
-        } else if t == Tier::High && (stt_rtf.map(|r| r > 0.15).unwrap_or(false) || llm_ms_per_token.map(|m| m > 30.0).unwrap_or(false)) {
+        } else if t == Tier::High && (stt_rtf.map(|r| r > 0.15).unwrap_or(false) || llm_prompt_ms.map(|m| m > 12.0).unwrap_or(false)) {
             t = Tier::Mid;
         }
         t
     }
+}
+
+/// The speech model's speed for `Hw::tier`: real dictations once there are
+/// some, else half the warm-up decode's (a first run is about twice as slow).
+pub fn stt_rtf(stt: &crate::stt::Stt) -> Option<f64> {
+    stt.recent_rtf().or(stt.warm_rtf().map(|r| r * 0.5))
 }
 
 /// Generation threads for the cleanup model: every logical CPU up to 8 (the
@@ -215,6 +221,6 @@ mod tests {
         assert_eq!(mid.tier(Some(0.5), None), Tier::Low);
         let big = Hw { logical: 16, physical: 8, ram_mb: 32_000, simulated: false };
         assert_eq!(big.static_tier(), Tier::High);
-        assert_eq!(big.tier(Some(0.05), Some(20.0)), Tier::High);
+        assert_eq!(big.tier(Some(0.05), Some(8.0)), Tier::High);
     }
 }

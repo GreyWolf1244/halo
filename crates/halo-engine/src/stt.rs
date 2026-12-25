@@ -11,6 +11,11 @@ pub struct Stt {
     threads: std::sync::atomic::AtomicI32,
     /// Silence added before and after the take (samples at 16 kHz).
     pad: std::sync::atomic::AtomicUsize,
+    /// Real-time factor of recent decodes (f64 bits; 0 = none yet): moving
+    /// average over real dictations of 1 s or more, for the hardware tier.
+    rtf: std::sync::atomic::AtomicU64,
+    /// Real-time factor of the warm-up decode (first run, so pessimistic).
+    warm_rtf: std::sync::atomic::AtomicU64,
 }
 
 /// v0.1.8: 0.1 s of silence each side (v0.1.7 used 0.3 s). Less audio for the
@@ -33,7 +38,7 @@ pub fn default_threads() -> i32 {
 impl Stt {
     /// `dir`: the extracted Parakeet folder (encoder/decoder/joiner.int8.onnx, tokens.txt).
     pub fn new(dir: &Path) -> Self {
-        Stt { dir: dir.to_path_buf(), rec: Mutex::new(None), threads: std::sync::atomic::AtomicI32::new(default_threads()), pad: std::sync::atomic::AtomicUsize::new(PAD) }
+        Stt { dir: dir.to_path_buf(), rec: Mutex::new(None), threads: std::sync::atomic::AtomicI32::new(default_threads()), pad: std::sync::atomic::AtomicUsize::new(PAD), rtf: Default::default(), warm_rtf: Default::default() }
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -44,15 +49,26 @@ impl Stt {
         self.pad.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Time one warm decode of `secs` seconds of synthetic audio: the
-    /// speech model's real-time factor on this machine (for hw::Hw::tier).
-    pub fn measure_rtf(&self, secs: f32) -> Option<f64> {
-        self.ensure_loaded().ok()?;
-        let n = (16_000.0 * secs) as usize;
-        let probe: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.0721).sin() * 0.02) + if i % 7 == 0 { 0.01 } else { -0.004 }).collect();
-        let t = std::time::Instant::now();
-        self.transcribe(&probe).ok()?;
-        Some(t.elapsed().as_secs_f64() / secs as f64)
+    /// Speech-model seconds per second of audio over recent real dictations.
+    pub fn recent_rtf(&self) -> Option<f64> {
+        let v = f64::from_bits(self.rtf.load(std::sync::atomic::Ordering::SeqCst));
+        (v > 0.0).then_some(v)
+    }
+
+    /// Same for the launch warm-up decode (first run: slower than later ones).
+    pub fn warm_rtf(&self) -> Option<f64> {
+        let v = f64::from_bits(self.warm_rtf.load(std::sync::atomic::Ordering::SeqCst));
+        (v > 0.0).then_some(v)
+    }
+
+    fn note_rtf(&self, secs: f64, took: f64) {
+        if secs < 1.0 {
+            return;
+        }
+        let r = took / secs;
+        let cur = f64::from_bits(self.rtf.load(std::sync::atomic::Ordering::SeqCst));
+        let next = if cur > 0.0 { cur * 0.7 + r * 0.3 } else { r };
+        self.rtf.store(next.to_bits(), std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn threads(&self) -> i32 {
@@ -71,7 +87,10 @@ impl Stt {
     pub fn warm(&self) -> Result<(), String> {
         self.ensure_loaded()?;
         let probe: Vec<f32> = (0..16_000).map(|i| ((i as f32 * 0.0721).sin() * 0.02) + if i % 7 == 0 { 0.01 } else { -0.004 }).collect();
-        self.transcribe(&probe).map(|_| ())
+        let t = std::time::Instant::now();
+        let r = self.decode(&probe).map(|_| ());
+        self.warm_rtf.store(t.elapsed().as_secs_f64().to_bits(), std::sync::atomic::Ordering::SeqCst);
+        r
     }
 
     pub fn unload(&self) {
@@ -106,6 +125,15 @@ impl Stt {
         if crate::audio::is_silent(samples) {
             return Ok(String::new());
         }
+        let t = std::time::Instant::now();
+        let r = self.decode(samples);
+        if r.is_ok() {
+            self.note_rtf(samples.len() as f64 / 16_000.0, t.elapsed().as_secs_f64());
+        }
+        r
+    }
+
+    fn decode(&self, samples: &[f32]) -> Result<String, String> {
         self.ensure_loaded()?;
         let g = self.rec.lock().map_err(|_| "STT lock poisoned")?;
         let rec = g.as_ref().ok_or("Speech model not loaded")?;

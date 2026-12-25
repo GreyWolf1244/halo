@@ -22,6 +22,25 @@ pub enum Tier {
     High,
 }
 
+impl Tier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Tier::Low => "low",
+            Tier::Mid => "mid",
+            Tier::High => "high",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Tier> {
+        match s {
+            "low" => Some(Tier::Low),
+            "mid" => Some(Tier::Mid),
+            "high" => Some(Tier::High),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Hw {
     pub logical: usize,
@@ -32,6 +51,12 @@ pub struct Hw {
     pub simulated: bool,
 }
 
+/// HALO_RAM_MB=N pretends the machine has N MB of memory (CI's weak-machine
+/// job runs under a memory cap that /proc/meminfo doesn't show).
+fn env_ram_mb() -> Option<u64> {
+    std::env::var("HALO_RAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0)
+}
+
 fn env_cores() -> Option<usize> {
     std::env::var("HALO_CORES").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0)
 }
@@ -39,7 +64,7 @@ fn env_cores() -> Option<usize> {
 pub fn detect() -> Hw {
     static H: OnceLock<Hw> = OnceLock::new();
     *H.get_or_init(|| {
-        let ram_mb = total_ram_mb();
+        let ram_mb = env_ram_mb().unwrap_or_else(total_ram_mb);
         match env_cores() {
             Some(n) => Hw { logical: n, physical: n, ram_mb, simulated: true },
             None => {
@@ -52,6 +77,21 @@ pub fn detect() -> Hw {
 }
 
 impl Hw {
+    /// Identifies this hardware for the saved tier: a tier saved on another
+    /// computer (or before a RAM upgrade) is not reused.
+    pub fn sig(&self) -> String {
+        format!("{}c{}p{}g", self.logical, self.physical, (self.ram_mb + 512) / 1024)
+    }
+
+    /// The tier to start with at launch: the one saved by the last run's
+    /// hardware check on this same hardware, else from cores and memory.
+    pub fn launch_tier(&self, saved_tier: &str, saved_sig: &str) -> Tier {
+        match Tier::parse(saved_tier) {
+            Some(t) if saved_sig == self.sig() => t,
+            _ => self.static_tier(),
+        }
+    }
+
     /// Tier from the hardware alone (before any timing is known).
     pub fn static_tier(&self) -> Tier {
         if self.logical <= 2 || self.physical <= 1 || (self.ram_mb > 0 && self.ram_mb < 6_000) {
@@ -222,5 +262,12 @@ mod tests {
         let big = Hw { logical: 16, physical: 8, ram_mb: 32_000, simulated: false };
         assert_eq!(big.static_tier(), Tier::High);
         assert_eq!(big.tier(Some(0.05), Some(8.0)), Tier::High);
+        // Saved tier: reused on the same hardware only.
+        assert_eq!(mid.launch_tier("low", &mid.sig()), Tier::Low);
+        assert_eq!(mid.launch_tier("low", &big.sig()), Tier::Mid);
+        assert_eq!(mid.launch_tier("", ""), Tier::Mid);
+        for t in [Tier::Low, Tier::Mid, Tier::High] {
+            assert_eq!(Tier::parse(t.as_str()), Some(t));
+        }
     }
 }

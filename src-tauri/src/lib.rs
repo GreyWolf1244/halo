@@ -148,11 +148,31 @@ pub fn warm(app: &AppHandle) {
         let calib = if llm_ok { llm.calib() } else { None };
         let hw = halo_engine::hw::detect();
         let tier = hw.tier(rtf, calib.map(|c| c.prompt_ms_per_token));
-        *st.tier.lock().unwrap() = tier;
+        set_tier(&st, tier);
         *st.hw_measured.lock().unwrap() = serde_json::json!({ "stt_rtf": rtf, "llm": calib, "hw": hw, "tier": tier });
         eprintln!("[halo] hardware: {hw:?}, speech model {rtf:?}x real time, llm {calib:?} -> tier {tier:?}");
+        // The check moved "auto" off Speed (a faster machine than its cores
+        // suggested): load the cleanup model now rather than on a dictation.
+        if !wants_llm && cleanup_on && halo_engine::hw::Mode::resolve(&speed, tier).llm() && models::is_ready(&st.models_dir, models::llm_for(&size)) {
+            if let Err(e) = llm.warm_up() {
+                eprintln!("[halo] llm warm-up: {e}");
+            }
+        }
         let _ = app.emit("halo://models-changed", ());
     });
+}
+
+/// Record the hardware tier and save it (with the hardware it belongs to) for
+/// the next launch.
+pub fn set_tier(st: &AppState, tier: halo_engine::hw::Tier) {
+    *st.tier.lock().unwrap() = tier;
+    let sig = halo_engine::hw::detect().sig();
+    let mut s = st.settings.lock().unwrap();
+    if s.hw_tier != tier.as_str() || s.hw_sig != sig {
+        s.hw_tier = tier.as_str().into();
+        s.hw_sig = sig;
+        let _ = s.save(&st.settings_path);
+    }
 }
 
 fn prune(st: &AppState) {
@@ -207,7 +227,7 @@ pub fn run() {
                 overlay: overlay::OverlayState::default(),
                 hook_error: Mutex::new(None),
                 last_latency: Mutex::new(db::Latency::default()),
-                tier: Mutex::new(halo_engine::hw::detect().static_tier()),
+                tier: Mutex::new(halo_engine::hw::detect().launch_tier(&settings.hw_tier, &settings.hw_sig)),
                 hw_measured: Mutex::new(serde_json::Value::Null),
                 key_tx: Mutex::new(None),
             };

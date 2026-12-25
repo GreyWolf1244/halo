@@ -688,7 +688,7 @@ fn process(
     {
         let llm_prompt = st.llm.calib().map(|c| c.prompt_ms_per_token);
         let t = halo_engine::hw::detect().tier(halo_engine::hw::stt_rtf(&st.stt), llm_prompt);
-        *st.tier.lock().unwrap() = t;
+        crate::set_tier(&st, t);
     }
     if debug_keys() {
         eprintln!(

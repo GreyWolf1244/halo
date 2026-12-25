@@ -57,6 +57,11 @@ pub struct Settings {
     /// Speed / Balanced / Quality (v0.1.9): "auto" | "speed" | "balanced" | "quality".
     /// Auto picks from the hardware check at launch (halo_engine::hw).
     pub speed: String,
+    /// Last hardware check's tier ("" | "low" | "mid" | "high") and the
+    /// hardware it was measured on (hw::Hw::sig), so the next launch starts
+    /// with it (and a weak machine never loads the cleanup model at all).
+    pub hw_tier: String,
+    pub hw_sig: String,
     pub auto_speaker: bool,
     pub onboarded: bool,
     pub user_name: String,
@@ -109,6 +114,8 @@ impl Default for Settings {
             layers: Layers::default(),
             llm_size: "1.5b".into(),
             speed: "auto".into(),
+            hw_tier: String::new(),
+            hw_sig: String::new(),
             auto_speaker: true,
             onboarded: false,
             user_name: String::new(),

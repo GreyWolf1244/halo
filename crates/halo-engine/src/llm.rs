@@ -320,6 +320,22 @@ impl Llm {
         cur.measured = true;
     }
 
+    /// A call for `r` ran past `budget_ms`: raise the decode estimate so
+    /// `estimate_ms(r)` comes out at least 1.25x the budget. (A cancelled
+    /// call never reaches `learn_speed`.)
+    fn note_overrun(&self, r: &Request, budget_ms: f64) {
+        let Some(est) = self.estimate_ms(r) else { return };
+        let mut c = self.calib.lock().unwrap();
+        let Some(cur) = c.as_mut() else { return };
+        let words = text::word_count(r.text) as f64;
+        let out = words * 1.35 + 8.0;
+        let want = budget_ms * 1.25;
+        if est < want && out > 0.0 {
+            cur.decode_ms_per_token += (want - est) / out;
+            cur.measured = true;
+        }
+    }
+
     /// Speed measured at warm-up (None until the model has been warmed).
     pub fn calib(&self) -> Option<Calib> {
         *self.calib.lock().unwrap()
@@ -370,6 +386,10 @@ impl Llm {
             Ok(Err(e)) => Within::Failed(e),
             Err(_) => {
                 cancel.store(true, Ordering::SeqCst);
+                // Ran past the budget: the estimate was too hopeful. Slow the
+                // decode estimate down so the next similar text is skipped
+                // up front instead of waiting the whole budget again.
+                self.note_overrun(r, budget.as_secs_f64() * 1000.0);
                 Within::TimedOut
             }
         }

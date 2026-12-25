@@ -235,6 +235,14 @@ t('the main window forwards the dictation key only where the backend asks (page_
   assert.ok(/call\('dictation_key', \{ action \}\)/.test(src));
 });
 
+t('Models > Clean up: Speed / Balanced / Quality row from existing pill buttons, no clash with model sizes', () => {
+  const src = readFileSync(new URL('../ui/js/pages/models.js', import.meta.url), 'utf8');
+  for (const v of ['auto', 'speed', 'balanced', 'quality']) assert.ok(src.includes(`['${v}', '`), v);
+  assert.ok(/class="pillb \$\{[^}]*\}" data-speed=/.test(src), 'speed buttons are pillb');
+  assert.ok(src.includes("setSettings({ speed: sp.dataset.speed })"));
+  assert.ok(src.includes("['1.5b', 'Standard']") && !src.includes("['1.5b', 'Balanced']"), 'one Balanced per card');
+});
+
 t('Uplink wording and notice rules', () => {
   const inc = { version: '0.1.9', notes: 'x' };
   const base = { current: '0.1.8', supported: true, skipped: '', incoming: null, progress: null, error: null };

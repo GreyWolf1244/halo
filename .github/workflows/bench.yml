@@ -22,14 +22,21 @@ jobs:
         os: [windows-latest, ubuntu-22.04]
         weak: [false]
         include:
-          # A weak laptop: 2 CPUs (taskset) and HALO_CORES=2, Linux AppImage path.
+          # A weak laptop, Linux AppImage path: 2 CPUs (taskset, HALO_CORES=2),
+          # 3.5 GB memory cap with no swap (systemd scope), reported as a 4 GB
+          # machine (HALO_RAM_MB). And a 1-CPU version of the same.
           - os: ubuntu-22.04
             weak: true
+            cpus: 2
+          - os: ubuntu-22.04
+            weak: true
+            cpus: 1
     runs-on: ${{ matrix.os }}
     env:
-      TAG: ${{ matrix.weak && 'Linux-weak2' || (matrix.os == 'windows-latest' && 'Windows' || 'Linux') }}
-      PIN: ${{ matrix.weak && 'taskset -c 0,1' || '' }}
-      HALO_CORES: ${{ matrix.weak && '2' || '' }}
+      TAG: ${{ matrix.weak && format('Linux-weak{0}', matrix.cpus) || (matrix.os == 'windows-latest' && 'Windows' || 'Linux') }}
+      PIN: ${{ matrix.weak && format('scripts/weak-run.sh {0} 3500', matrix.cpus) || '' }}
+      HALO_CORES: ${{ matrix.weak && matrix.cpus || '' }}
+      HALO_RAM_MB: ${{ matrix.weak && '4096' || '' }}
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
@@ -94,7 +101,7 @@ jobs:
         run: |
           mkdir -p bench-out
           if [ "${{ matrix.weak }}" = true ]; then
-            $PIN crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${TAG}.json" --label "${GITHUB_SHA::7}-weak2" --takes 8 --forced 4 --idle 0 --baseline bench/baseline.json
+            $PIN crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${TAG}.json" --label "${GITHUB_SHA::7}-weak${{ matrix.cpus }}" --takes ${{ matrix.cpus == 1 && 6 || 8 }} --forced ${{ matrix.cpus == 1 && 3 || 4 }} --idle 0 --baseline bench/baseline.json
           else
             crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --llm-alt bench-models/qwen2.5-0.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${TAG}.json" --label "${GITHUB_SHA::7}" $( [ -f bench/baseline.json ] && echo --baseline bench/baseline.json )
           fi
@@ -122,5 +129,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bench-${{ matrix.weak && 'Linux-weak2' || runner.os }}
+          name: bench-${{ matrix.weak && format('Linux-weak{0}', matrix.cpus) || runner.os }}
           path: bench-out/

@@ -284,7 +284,51 @@ fn strip_fillers_line(text: &str) -> String {
     if out.is_empty() {
         return text.trim().to_string();
     }
+    collapse_repeats(&mut out);
     out.join(" ")
+}
+
+/// Stutters and restarts the speech model writes out: "the, the intake",
+/// "can you can you send", "I want to, I want to try". The earlier copy goes,
+/// keeping its capital, and takes the later copy's trailing punctuation.
+/// v0.1.8: this is what the rule-based cleanup (Speed mode, or Balanced when
+/// the LLM wouldn't fit in its budget) does without the LLM. Single words in
+/// OK_DOUBLES ("that that", "had had") are left alone unless a comma sits between them.
+fn collapse_repeats(out: &mut Vec<String>) {
+    let mut i = 0;
+    while i < out.len() {
+        let mut done = false;
+        for n in (1..=4usize).rev() {
+            if i + 2 * n > out.len() {
+                continue;
+            }
+            let a: Vec<String> = out[i..i + n].iter().map(|t| norm(t)).collect();
+            let b: Vec<String> = out[i + n..i + 2 * n].iter().map(|t| norm(t)).collect();
+            if a.iter().any(|w| w.is_empty() || !w.chars().any(|c| c.is_alphabetic())) || a != b {
+                continue;
+            }
+            // "that that" can be real English; "that, that" is a stutter.
+            if n == 1 && OK_DOUBLES.contains(&a[0].as_str()) && !out[i].ends_with(',') {
+                continue;
+            }
+            // Only the comma (or nothing) may sit inside the first copy's end:
+            // "six. Six" is two sentences, not a stutter.
+            if out[i + n - 1].ends_with(|c: char| matches!(c, '.' | '?' | '!' | ':' | ';')) {
+                continue;
+            }
+            let (_, _, later_suf) = split_affixes(&out[i + 2 * n - 1]);
+            let later_suf = later_suf.to_string();
+            let (pre, core, _) = split_affixes(&out[i + n - 1]);
+            let fixed = format!("{pre}{core}{later_suf}");
+            out[i + n - 1] = fixed;
+            out.drain(i + n..i + 2 * n);
+            done = true;
+            break;
+        }
+        if !done {
+            i += 1;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- dictionary
@@ -870,6 +914,17 @@ pub fn vocab_suspect(text: &str, vocab: &[String], misheard: &[String]) -> bool 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeats_collapse() {
+        assert_eq!(strip_fillers("So the, the intake keeps jamming."), "So the intake keeps jamming.");
+        assert_eq!(strip_fillers("Hey can you can you send me the notes?"), "Hey can you send me the notes?");
+        assert_eq!(strip_fillers("I want to, um, I want to try the new song."), "I want to try the new song.");
+        assert_eq!(strip_fillers("I'll text you when I'm, uh, when I'm on my way."), "I'll text you when I'm on my way.");
+        assert_eq!(strip_fillers("Thanks, that, that really helped."), "Thanks, that really helped.");
+        assert_eq!(strip_fillers("I know that that is true."), "I know that that is true.");
+        assert_eq!(strip_fillers("It was six. Six more to go."), "It was six. Six more to go.");
+    }
+
     use super::*;
 
     #[test]

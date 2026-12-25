@@ -139,13 +139,14 @@ pub fn warm(app: &AppHandle) {
                 });
             }
         });
-        // Hardware check (v0.1.8): one timed 3 s decode once everything is
-        // loaded (the LLM timed itself during its warm-up). A weak machine
-        // drops to the Speed tier, which "auto" turns into rule-based cleanup.
-        let rtf = if stt_ok { stt.measure_rtf(3.0) } else { None };
+        // Hardware check (v0.1.8): cores and memory, plus the warm-up's own
+        // timings (speech-model warm-up decode, the LLM's prompt evaluation),
+        // so it costs nothing extra. Real dictations refine it (pipeline.rs).
+        // A weak machine gets the Low tier, which "auto" makes Speed.
+        let rtf = if stt_ok { halo_engine::hw::stt_rtf(&stt) } else { None };
         let calib = if llm_ok { llm.calib() } else { None };
         let hw = halo_engine::hw::detect();
-        let tier = hw.tier(rtf, calib.map(|c| c.decode_ms_per_token));
+        let tier = hw.tier(rtf, calib.map(|c| c.prompt_ms_per_token));
         *st.tier.lock().unwrap() = tier;
         *st.hw_measured.lock().unwrap() = serde_json::json!({ "stt_rtf": rtf, "llm": calib, "hw": hw, "tier": tier });
         eprintln!("[halo] hardware: {hw:?}, speech model {rtf:?}x real time, llm {calib:?} -> tier {tier:?}");

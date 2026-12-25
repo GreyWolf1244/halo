@@ -289,8 +289,7 @@ fn warm(e: &Eng) -> std::thread::JoinHandle<(Value, Option<hw::Tier>)> {
         let a = std::thread::spawn(move || {
             let _ = stt.warm();
             let t = ms(t0);
-            let rtf = if path == PathKind::New { stt.measure_rtf(3.0) } else { None };
-            (t, rtf)
+            (t, hw::stt_rtf(&stt))
         });
         let b = std::thread::spawn(move || {
             let _ = spk.ensure_loaded();
@@ -304,7 +303,7 @@ fn warm(e: &Eng) -> std::thread::JoinHandle<(Value, Option<hw::Tier>)> {
         let (sa, rtf) = a.join().unwrap();
         let (sb, sc) = (b.join().unwrap(), c.join().unwrap());
         let calib = llm.calib();
-        let tier = if path == PathKind::New { Some(hw::detect().tier(rtf, calib.map(|c| c.decode_ms_per_token))) } else { None };
+        let tier = if path == PathKind::New { Some(hw::detect().tier(rtf, calib.map(|c| c.prompt_ms_per_token))) } else { None };
         (json!({ "stt_ready_ms": round1(sa), "speaker_ready_ms": round1(sb), "llm_ready_ms": round1(sc), "stt_rtf": rtf.map(|r| (r * 1000.0).round() / 1000.0), "llm_calib": calib, "tier": tier }), tier)
     })
 }
@@ -362,7 +361,11 @@ fn spec_runner(e: &Eng) -> tachys::Runner<core::Heard> {
         let (working, _) = text::correct_vocabulary(&cmd.text, &[], &HashMap::new());
         if mode.llm() && wants_llm(&working) {
             let req = llm::Request { text: &working, style: Style::Casual, app: "Notepad", vocab: &[], fixes: &[] };
-            llm.cleanup_with(&req, cancel).ok()?;
+            if mode.llm_budget_ms().is_some() {
+                llm.prefetch(&req); // Balanced: a hit never waits for the LLM
+            } else {
+                llm.cleanup_with(&req, cancel).ok()?;
+            }
         }
         Some(h)
     })
@@ -758,7 +761,8 @@ fn mic_probe(new: bool) -> Value {
 fn llm_main() {
     let v: Vec<String> = std::env::args().collect();
     let path = PathBuf::from(&v[2]);
-    let set = load_cleanup(Path::new(&v[3]));
+    // The first 12 sentences (the v0.1.7 set) keep the grid's run time down.
+    let set: Vec<(String, String)> = load_cleanup(Path::new(&v[3])).into_iter().take(12).collect();
     let m = llm::Llm::new(path);
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as i32;
     let physical = halo_engine::physical_cores() as i32;

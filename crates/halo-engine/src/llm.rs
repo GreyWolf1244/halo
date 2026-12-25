@@ -12,13 +12,13 @@
 //! on CPU a batch of k tokens costs about k single steps, so it measured
 //! slower (halo-bench `llm` grid, BENCHMARKS.md) even with ~60% of drafts accepted.
 //!
-//! v0.1.8 (weak machines): the warm-up times the model (prompt and decode
-//! speed per token), so `estimate_ms` can tell before a call whether it fits
-//! a budget, and `cleanup_within` gives up on a call that runs past it (the
-//! caller inserts the rule-based text instead). Threads: every logical CPU
-//! (the speech models are idle when it runs). Prompt-lookup with a draft of
-//! 4 is on for models over ~700 MB (faster for 1.5B in the grid, slower for
-//! 0.5B). New-token cap: about the input's length (cleanup only shortens).
+//! v0.1.8 (weak machines): the warm-up's prompt evaluation is timed and every
+//! real cleanup updates the decode speed, so `estimate_ms` can tell before a
+//! call whether it fits a budget, and `cleanup_within` gives up on a call
+//! that runs past it (the caller inserts the rule-based text instead).
+//! Threads: every logical CPU (the speech models are idle when it runs).
+//! Prompt-lookup stays off (slower on the 48-sentence set). New-token cap:
+//! about the input's length (cleanup only shortens).
 
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::context::LlamaContext;
@@ -85,8 +85,11 @@ pub const LOOKAHEAD_AUTO: usize = usize::MAX;
 /// Speed measured at warm-up (ms per token).
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct Calib {
+    /// Measured on the fixed prompt at warm-up.
     pub prompt_ms_per_token: f64,
+    /// Guessed from the prompt speed until a real cleanup was timed.
     pub decode_ms_per_token: f64,
+    pub measured: bool,
 }
 
 /// What `cleanup_within` did.
@@ -143,6 +146,8 @@ pub struct Llm {
     /// Held for a whole cleanup call, so a second call for the same request
     /// (the release after the speculative pass) waits and then finds the answer remembered.
     run: Mutex<()>,
+    /// Memo key of the cleanup running now (the speculative pass's, usually).
+    in_flight: Mutex<Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -209,7 +214,7 @@ fn backend() -> Result<&'static LlamaBackend, String> {
 
 impl Llm {
     pub fn new(path: PathBuf) -> Self {
-        Llm { path: Mutex::new(path), model: Mutex::new(None), session: Mutex::new(None), opts: Mutex::new(Opts::default()), memo: Mutex::new(VecDeque::new()), stats: Mutex::new((0, 0, 0)), calib: Mutex::new(None), run: Mutex::new(()) }
+        Llm { path: Mutex::new(path), model: Mutex::new(None), session: Mutex::new(None), opts: Mutex::new(Opts::default()), memo: Mutex::new(VecDeque::new()), stats: Mutex::new((0, 0, 0)), calib: Mutex::new(None), run: Mutex::new(()), in_flight: Mutex::new(None) }
     }
 
     pub fn opts(&self) -> Opts {
@@ -293,28 +298,26 @@ impl Llm {
         let prompt_ms = if fresh { Some(t.elapsed().as_secs_f64() * 1000.0 / n.max(1) as f64) } else { None };
         drop(g);
         if let Some(p) = prompt_ms {
-            if self.calib.lock().unwrap().is_none() {
-                self.calibrate(p);
-            }
+            let mut c = self.calib.lock().unwrap();
+            // Decode speed is a guess until a real cleanup has been timed
+            // (about 2.2x the prompt cost per token on the CI runners).
+            let decode = c.filter(|c| c.measured).map(|c| c.decode_ms_per_token).unwrap_or(p * 2.2);
+            *c = Some(Calib { prompt_ms_per_token: p, decode_ms_per_token: decode, measured: c.map(|c| c.measured).unwrap_or(false) });
         }
         Ok(())
     }
 
-    /// One short timed cleanup at warm-up: decode speed per token.
-    fn calibrate(&self, prompt_ms_per_token: f64) {
-        let o = self.opts();
-        let req = Request { text: "um so I think we should uh meet at the the library at four", style: Style::Casual, app: "Notepad", vocab: &[], fixes: &[] };
-        let _ = self.take_stats();
-        let t = Instant::now();
-        let ok = self.cleanup_inner(&req, Opts { memo: false, ..o }, &AtomicBool::new(false)).is_ok();
-        let total = t.elapsed().as_secs_f64() * 1000.0;
-        let (steps, _, acc) = self.take_stats();
-        let toks = (steps + acc).max(1) as f64;
-        if ok {
-            let req_toks = 40.0; // the request part of the prompt for this sentence, about
-            let decode = ((total - req_toks * prompt_ms_per_token) / toks).max(prompt_ms_per_token);
-            *self.calib.lock().unwrap() = Some(Calib { prompt_ms_per_token, decode_ms_per_token: decode });
+    /// A real cleanup took `ms` for `req_tokens` prompt tokens and
+    /// `gen_tokens` generated ones: update the decode speed (moving average).
+    fn learn_speed(&self, ms: f64, req_tokens: usize, gen_tokens: usize) {
+        if gen_tokens < 4 {
+            return;
         }
+        let mut c = self.calib.lock().unwrap();
+        let Some(cur) = c.as_mut() else { return };
+        let d = ((ms - req_tokens as f64 * cur.prompt_ms_per_token) / gen_tokens as f64).max(cur.prompt_ms_per_token);
+        cur.decode_ms_per_token = if cur.measured { cur.decode_ms_per_token * 0.6 + d * 0.4 } else { d };
+        cur.measured = true;
     }
 
     /// Speed measured at warm-up (None until the model has been warmed).
@@ -344,9 +347,14 @@ impl Llm {
                 return Within::Done(v.clone());
             }
         }
-        if let Some(est) = self.estimate_ms(r) {
-            if est > budget.as_secs_f64() * 1000.0 {
-                return Within::Skipped { estimate_ms: est };
+        // The speculative pass may already be cleaning up this very text:
+        // then waiting (up to the budget) for its answer beats skipping.
+        let running = self.in_flight.lock().unwrap().as_deref() == Some(Self::memo_key(r).as_str());
+        if !running {
+            if let Some(est) = self.estimate_ms(r) {
+                if est > budget.as_secs_f64() * 1000.0 {
+                    return Within::Skipped { estimate_ms: est };
+                }
             }
         }
         let (text_, app, vocab, fixes, style) = (r.text.to_string(), r.app.to_string(), r.vocab.to_vec(), r.fixes.to_vec(), r.style);
@@ -367,15 +375,30 @@ impl Llm {
         }
     }
 
-    fn lookahead_for(&self, o: Opts) -> usize {
-        if o.lookahead != LOOKAHEAD_AUTO {
-            return o.lookahead;
+    /// Start cleaning up `r` in the background (answer remembered) and
+    /// return at once. The speculative pass uses it in Balanced mode, so a
+    /// Tachys hit never waits for the LLM: the release's `cleanup_within`
+    /// waits for this call, at most its budget.
+    pub fn prefetch(self: &Arc<Self>, r: &Request) {
+        if self.memo.lock().unwrap().iter().any(|(k, _)| *k == Self::memo_key(r)) {
+            return;
         }
-        let big = std::fs::metadata(self.path()).map(|m| m.len() > 700_000_000).unwrap_or(false);
-        if big {
-            4
-        } else {
+        let (text_, app, vocab, fixes, style) = (r.text.to_string(), r.app.to_string(), r.vocab.to_vec(), r.fixes.to_vec(), r.style);
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let req = Request { text: &text_, style, app: &app, vocab: &vocab, fixes: &fixes };
+            let _ = me.cleanup(&req);
+        });
+    }
+
+    /// Draft length in effect. LOOKAHEAD_AUTO is off: v0.1.8's grid on the
+    /// 48-sentence set measured draft 4 slower than plain decoding for both
+    /// model sizes at 2 and 4 threads (it looked faster on v0.1.7's 12).
+    fn lookahead_for(&self, o: Opts) -> usize {
+        if o.lookahead == LOOKAHEAD_AUTO {
             0
+        } else {
+            o.lookahead
         }
     }
 
@@ -416,7 +439,10 @@ impl Llm {
                 return Ok(v.clone());
             }
         }
-        let out = self.cleanup_inner(r, o, cancel)?;
+        *self.in_flight.lock().unwrap() = Some(Self::memo_key(r));
+        let out = self.cleanup_inner(r, o, cancel);
+        *self.in_flight.lock().unwrap() = None;
+        let out = out?;
         if let Some(k) = key {
             let mut m = self.memo.lock().unwrap();
             m.push_back((k, out.clone()));
@@ -533,6 +559,7 @@ impl Llm {
 
     /// v0.1.6's generation loop, one token per decode (A/B baseline).
     fn cleanup_plain(&self, r: &Request, o: Opts, cancel: &AtomicBool) -> Result<String, String> {
+        let t0 = Instant::now();
 
         let text = r.text.trim();
         if text::word_count(text) < 2 {
@@ -585,6 +612,7 @@ impl Llm {
             pos += 1;
             sess.ctx.decode(&mut batch).map_err(|e| format!("LLM decode: {e}"))?;
         }
+        self.learn_speed(t0.elapsed().as_secs_f64() * 1000.0, req.len(), (pos as usize).saturating_sub(n_prefix + req.len()) + 1);
         let Some(cleaned) = parsed.or_else(|| parse(&out)) else { return Ok(text.to_string()) };
         Ok(guard(text, &cleaned, r.style, r.vocab))
     }

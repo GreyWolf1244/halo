@@ -309,7 +309,13 @@ fn spec_runner(app: &AppHandle, target: Target, settings: crate::settings::Setti
         if use_llm {
             let fixes: Vec<(String, String)> = speaker.as_ref().map(|s| s.corrections.clone()).unwrap_or_default();
             let req = crate::llm::Request { text: &working, style, app: &target.app, vocab: &dict.vocab, fixes: &fixes };
-            st.llm.cleanup_with(&req, cancel).ok()?;
+            if speed_mode(&st, &settings).llm_budget_ms().is_some() {
+                // Balanced: clean up in the background; the release waits for
+                // it at most its budget (a Tachys hit never waits on the LLM).
+                st.llm.prefetch(&req);
+            } else {
+                st.llm.cleanup_with(&req, cancel).ok()?;
+            }
         }
         Some(h)
     })
@@ -678,6 +684,12 @@ fn process(
     }
     lat.insert = Some(ms(t));
     lat.total = ms(released);
+    // Refine the hardware tier with this machine's real speech-model speed.
+    {
+        let llm_prompt = st.llm.calib().map(|c| c.prompt_ms_per_token);
+        let t = halo_engine::hw::detect().tier(halo_engine::hw::stt_rtf(&st.stt), llm_prompt);
+        *st.tier.lock().unwrap() = t;
+    }
     if debug_keys() {
         eprintln!(
             "[halo] timing release->text {} ms (tachys {}, waited {:.0} ms, passes {}, trimmed {:.2} s) vad {:.1} hear {} (stt {:.0}, speaker {:.0}) clean {:?} (llm {}) check {:?} insert {:?} process {} ms",

@@ -346,7 +346,10 @@ impl Injector {
             self.key(shift_kc, false);
         }
         self.sync();
-        std::thread::sleep(Duration::from_millis(2));
+        // v0.1.8: 1 ms (was 2): the sync above already waits for the X server
+        // to take the key; this only paces the target app. Halves the fixed
+        // cost of typing (about 80 ms saved on an 80-character dictation).
+        std::thread::sleep(Duration::from_millis(1));
         true
     }
 

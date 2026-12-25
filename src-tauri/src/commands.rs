@@ -112,6 +112,9 @@ pub fn settings_set(app: AppHandle, st: State<'_, AppState>, patch: Value) -> R<
     if new.llm_size != old.llm_size {
         st.llm.set_path(models::dest_path(&st.models_dir, models::llm_for(&new.llm_size)));
         crate::warm(&app);
+    } else if new.speed != old.speed && crate::pipeline::speed_mode(&st, &new).llm() && !st.llm.is_loaded() {
+        // Leaving Speed: load the cleanup model now, not on the next dictation.
+        crate::warm(&app);
     }
     st.overlay.locked.store(new.pill_locked, Ordering::SeqCst);
     if new.linux_pill_mode != old.linux_pill_mode {
@@ -584,6 +587,7 @@ pub fn models_status(st: State<'_, AppState>) -> Value {
         .collect();
     json!({
         "models": list, "llm_size": s.llm_size, "layers": s.layers,
+        "speed": s.speed, "speed_effective": crate::pipeline::speed_mode(&st, &s).as_str(), "tier": *st.tier.lock().unwrap(), "hw": st.hw_measured.lock().unwrap().clone(),
         "latency": *st.last_latency.lock().unwrap(), "compute": "CPU",
         "threads": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
         "models_dir": st.models_dir.to_string_lossy(),

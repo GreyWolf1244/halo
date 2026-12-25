@@ -14,19 +14,23 @@
 //! and the word error rate on the 40 clips. Insert time is measured by the
 //! app's own UI tests (it needs a desktop and a target app), not here.
 //!
-//! Every measurement is a same-run A/B: "legacy" is v0.1.6's release path
-//! (kept behind switches: logical-core threads, one-token LLM decoding,
-//! speaker after STT, whole take, LLM always, serial model loading, no mic
-//! linger) and "new" is v0.1.7's (Tachys, canonical quiet tail, LLM gate,
-//! prompt-lookup decoding, physical-core threads, speaker beside STT,
-//! parallel load + warm-up, re-warm after idle, mic linger + pre-roll).
+//! Every measurement is a same-run A/B: "legacy" is v0.1.7's release path as
+//! released (0.3 s pads, LLM on physical cores, no draft, wide token cap,
+//! speaker ID beside STT, 12 s live preview every 650 ms) and "new" is
+//! v0.1.8's (hardware tier -> Speed / Balanced / Quality, 1 s LLM budget in
+//! Balanced, 0.1 s pads, LLM on all logical CPUs, draft 4 for big models,
+//! tight token cap, no speaker ID at release on 2-core machines, lighter
+//! preview on weak ones).
+//!
+//! Weak-machine runs: HALO_CORES=2 under `taskset -c 0,1` (Linux CI).
+//! HALO_SPEED=speed|balanced|quality overrides the automatic choice.
 //!
 //! Usage:
-//!   halo-bench --models DIR --llm FILE [--llm-alt FILE] --bench DIR --out FILE [--label L] [--baseline FILE]
+//!   halo-bench --models DIR --llm FILE [--llm-alt FILE] --bench DIR --out FILE [--label L] [--baseline FILE] [--takes N] [--forced N] [--idle SECS (0 = skip)]
 //!   halo-bench cold --mode legacy|new --models DIR --llm FILE --bench DIR --out FILE   (fresh process: first press after launch)
 
 use halo_core::text::{self, Style};
-use halo_engine::{audio, core, llm, speaker, stt, tachys, vad};
+use halo_engine::{audio, core, hw, llm, speaker, stt, tachys, vad};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -55,10 +59,11 @@ struct Args {
     cold: bool,
     mode: String,
     baseline: Option<PathBuf>,
+    forced: usize,
 }
 
 fn args() -> Args {
-    let mut a = Args { models: "models".into(), llm: PathBuf::new(), llm_alt: None, bench: "bench".into(), out: "bench-out.json".into(), label: "run".into(), takes: 12, idle_secs: 30, cold: false, mode: "new".into(), baseline: None };
+    let mut a = Args { models: "models".into(), llm: PathBuf::new(), llm_alt: None, bench: "bench".into(), out: "bench-out.json".into(), label: "run".into(), takes: 12, idle_secs: 30, cold: false, mode: "new".into(), baseline: None, forced: 6 };
     let v: Vec<String> = std::env::args().collect();
     let mut i = 1;
     if v.get(1).map(|x| x == "cold").unwrap_or(false) {
@@ -78,6 +83,7 @@ fn args() -> Args {
             "--idle" => a.idle_secs = next.parse().unwrap_or(30),
             "--mode" => a.mode = next,
             "--baseline" => a.baseline = Some(next.into()),
+            "--forced" => a.forced = next.parse().unwrap_or(6),
             other => panic!("unknown argument {other}"),
         }
         i += 2;
@@ -169,73 +175,6 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-// ------------------------------------------------------------------ engines
-
-struct Eng {
-    stt: Arc<stt::Stt>,
-    spk: Arc<speaker::SpeakerId>,
-    llm: Arc<llm::Llm>,
-}
-
-#[derive(Default, Clone, Debug)]
-struct Stages {
-    vad: f64,
-    stt: f64,
-    speaker: f64,
-    llm: f64,
-    punct: f64,
-    resample: f64,
-    llm_ran: bool,
-}
-
-/// v0.1.6's release path (pipeline.rs `process`, layers on, one enrolled
-/// voice, empty dictionary, casual style), stage by stage and in series.
-fn legacy_core(e: &Eng, samples: &[f32], st: &mut Stages) -> String {
-    let t = Instant::now();
-    let raw = e.stt.transcribe(samples).unwrap_or_default();
-    st.stt = ms(t);
-    if raw.trim().is_empty() {
-        return String::new();
-    }
-    let t = Instant::now();
-    let tail = &samples[samples.len().saturating_sub(16_000 * 30)..];
-    let _emb = e.spk.embed(tail);
-    st.speaker = ms(t);
-    let cmd = text::apply_voice_commands(&raw, &[]);
-    let (mut working, _) = text::correct_vocabulary(&cmd.text, &[], &HashMap::new());
-    let style = Style::Casual;
-    let t = Instant::now();
-    let req = llm::Request { text: &working, style, app: "Notepad", vocab: &[], fixes: &[] };
-    if let Ok(c) = e.llm.cleanup(&req) {
-        working = c;
-    }
-    st.llm_ran = true;
-    working = text::strip_fillers(&working);
-    st.llm = ms(t);
-    let t = Instant::now();
-    working = text::grammar_check(&working, style).text;
-    st.punct = ms(t);
-    working = text::restore_caps(&working, &cmd.caps);
-    working.trim_matches(' ').to_string()
-}
-
-/// v0.1.6's launch warm-up (lib.rs `warm`): STT, then speaker, then the LLM, in series.
-fn legacy_warm(e: &Eng) -> std::thread::JoinHandle<Value> {
-    let (stt, spk, llm) = (e.stt.clone(), e.spk.clone(), e.llm.clone());
-    std::thread::spawn(move || {
-        let t0 = Instant::now();
-        let _ = stt.ensure_loaded();
-        let a = ms(t0);
-        let _ = spk.ensure_loaded();
-        let b = ms(t0);
-        let _ = llm.warm_up();
-        let c = ms(t0);
-        json!({ "stt_ready_ms": round1(a), "speaker_ready_ms": round1(b), "llm_ready_ms": round1(c) })
-    })
-}
-
-// ------------------------------------------------------------------ takes
-
 fn upsample(x: &[f32]) -> Vec<f32> {
     let r = sherpa_onnx::LinearResampler::create(16_000, MIC_RATE as i32).unwrap();
     r.resample(x, true)
@@ -252,50 +191,6 @@ fn room_noise(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-struct TakeOut {
-    release_ms: f64,
-    text: String,
-    stages: Stages,
-}
-
-/// Play `clip` (+ `quiet` seconds of held quiet) into a live buffer in real
-/// time, with the app's live-partials loop running, then "release" and run
-/// the release path. Returns release -> text.
-fn take_legacy(e: &Eng, clip: &[f32], quiet: f32, seed: u64) -> TakeOut {
-    audio_env(false);
-    let mut a = clip.to_vec();
-    a.extend(room_noise((quiet * 16_000.0) as usize, seed));
-    let native = upsample(&a);
-    let live = audio::Live { buf: Arc::new(Mutex::new(Vec::new())), rate: MIC_RATE };
-    let stop = Arc::new(AtomicBool::new(false));
-    // Live partials, as pipeline.rs `start` runs them.
-    {
-        let live = live.clone();
-        let stop = stop.clone();
-        let stt = e.stt.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            while !stop.load(Ordering::SeqCst) {
-                if stt.is_loaded() {
-                    let snap = live.snapshot_16k(12.0);
-                    let _ = stt.try_transcribe(&snap);
-                }
-                std::thread::sleep(Duration::from_millis(650));
-            }
-        });
-    }
-    feed(&live, &native);
-    let release = Instant::now();
-    stop.store(true, Ordering::SeqCst);
-    let samples = std::mem::take(&mut *live.buf.lock().unwrap());
-    let mut st = Stages::default();
-    let t = Instant::now();
-    let s16 = audio::resample(&samples, MIC_RATE);
-    st.resample = ms(t);
-    let text = legacy_core(e, &s16, &mut st);
-    TakeOut { release_ms: ms(release), text, stages: st }
-}
-
 /// Real-time feed in 10 ms blocks (what a mic callback delivers).
 fn feed(live: &audio::Live, native: &[f32]) {
     let block = (MIC_RATE / 100) as usize;
@@ -310,25 +205,115 @@ fn feed(live: &audio::Live, native: &[f32]) {
     }
 }
 
-
 fn audio_env(new: bool) {
     std::env::set_var("HALO_MIC_LINGER", if new { "1" } else { "0" });
 }
-
-// ------------------------------------------------------------------ v0.1.7 path
 
 fn vad_model() -> PathBuf {
     let dir = std::env::temp_dir().join("halo-bench");
     vad::model_path(&dir).expect("vad model")
 }
 
-/// v0.1.7's release path after the canonical input is built: speech and
-/// speaker side by side (or the speculative pass's result), the LLM only when
-/// the gate says so, then the rule passes.
-fn new_core(e: &Eng, samples: &[f32], heard: Option<core::Heard>, st: &mut Stages) -> String {
+// ------------------------------------------------------------------ engines
+
+/// Which release path an engine runs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PathKind {
+    /// v0.1.7 as released: 0.3 s pads, LLM on physical cores, no draft, wide
+    /// token cap, speaker ID beside STT, 12 s live preview every 650 ms, LLM
+    /// whenever the gate says so.
+    V017,
+    /// v0.1.8: hardware tier -> Speed / Balanced / Quality, 0.1 s pads, LLM on
+    /// all logical CPUs, draft 4 for big models, tight cap, 1 s budget in
+    /// Balanced, no speaker ID at release on 2-core machines, lighter preview.
+    New,
+}
+
+struct Eng {
+    stt: Arc<stt::Stt>,
+    spk: Arc<speaker::SpeakerId>,
+    llm: Arc<llm::Llm>,
+    path: PathKind,
+    mode: hw::Mode,
+    spk_release: bool,
+    partials: (f32, u64),
+}
+
+#[derive(Default, Clone, Debug)]
+struct Stages {
+    vad: f64,
+    stt: f64,
+    speaker: f64,
+    llm: f64,
+    punct: f64,
+    llm_ran: bool,
+    /// Balanced: the LLM was skipped or cut off by the budget, rule text used.
+    llm_fallback: bool,
+}
+
+struct TakeOut {
+    release_ms: f64,
+    text: String,
+    stages: Stages,
+}
+
+struct NewTake {
+    out: TakeOut,
+    outcome: tachys::Outcome,
+}
+
+fn make_eng(a: &Args, path: PathKind) -> Eng {
+    let parakeet = a.models.join("parakeet-tdt-0.6b-v2-int8");
+    let spk_path = a.models.join("3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx");
+    let mut e = Eng { stt: Arc::new(stt::Stt::new(&parakeet)), spk: Arc::new(speaker::SpeakerId::new(&spk_path)), llm: Arc::new(llm::Llm::new(a.llm.clone())), path, mode: hw::Mode::Quality, spk_release: true, partials: (12.0, 650) };
+    match path {
+        PathKind::V017 => {
+            e.stt.set_pad(stt::PAD_V017);
+            e.llm.set_opts(llm::Opts::v017());
+        }
+        PathKind::New => {
+            let h = hw::detect();
+            e.spk_release = !h.low_core();
+        }
+    }
+    e
+}
+
+/// Launch warm-up as each version does it (models side by side). v0.1.8 also
+/// times the speech model and the LLM to pick its tier. Returns load timings
+/// and (for New) the measured tier.
+fn warm(e: &Eng) -> std::thread::JoinHandle<(Value, Option<hw::Tier>)> {
+    let (stt, spk, llm, path) = (e.stt.clone(), e.spk.clone(), e.llm.clone(), e.path);
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let a = std::thread::spawn(move || {
+            let _ = stt.warm();
+            let t = ms(t0);
+            let rtf = if path == PathKind::New { stt.measure_rtf(3.0) } else { None };
+            (t, rtf)
+        });
+        let b = std::thread::spawn(move || {
+            let _ = spk.ensure_loaded();
+            ms(t0)
+        });
+        let llm2 = llm.clone();
+        let c = std::thread::spawn(move || {
+            let _ = llm2.warm_up();
+            ms(t0)
+        });
+        let (sa, rtf) = a.join().unwrap();
+        let (sb, sc) = (b.join().unwrap(), c.join().unwrap());
+        let calib = llm.calib();
+        let tier = if path == PathKind::New { Some(hw::detect().tier(rtf, calib.map(|c| c.decode_ms_per_token))) } else { None };
+        (json!({ "stt_ready_ms": round1(sa), "speaker_ready_ms": round1(sb), "llm_ready_ms": round1(sc), "stt_rtf": rtf.map(|r| (r * 1000.0).round() / 1000.0), "llm_calib": calib, "tier": tier }), tier)
+    })
+}
+
+/// The release path after the canonical input is built.
+fn core_text(e: &Eng, samples: &[f32], heard: Option<core::Heard>, st: &mut Stages) -> String {
     let h = match heard {
         Some(h) => h,
-        None => core::hear(&e.stt, Some(&e.spk), samples, true).unwrap_or_default(),
+        None => core::hear(&e.stt, if e.spk_release { Some(&e.spk) } else { None }, samples, true).unwrap_or_default(),
     };
     st.stt = h.stt_ms;
     st.speaker = h.speaker_ms;
@@ -339,12 +324,20 @@ fn new_core(e: &Eng, samples: &[f32], heard: Option<core::Heard>, st: &mut Stage
     let (mut working, _) = text::correct_vocabulary(&cmd.text, &[], &HashMap::new());
     let style = Style::Casual;
     let t = Instant::now();
-    if wants_llm(&working) {
+    if e.mode.llm() && wants_llm(&working) {
         let req = llm::Request { text: &working, style, app: "Notepad", vocab: &[], fixes: &[] };
-        if let Ok(c) = e.llm.cleanup(&req) {
-            working = c;
-        }
         st.llm_ran = true;
+        match e.mode.llm_budget_ms() {
+            None => {
+                if let Ok(c) = e.llm.cleanup(&req) {
+                    working = c;
+                }
+            }
+            Some(b) => match e.llm.cleanup_within(&req, Duration::from_millis(b)) {
+                llm::Within::Done(c) => working = c,
+                _ => st.llm_fallback = true,
+            },
+        }
     }
     working = text::strip_fillers(&working);
     st.llm = ms(t);
@@ -356,17 +349,18 @@ fn new_core(e: &Eng, samples: &[f32], heard: Option<core::Heard>, st: &mut Stage
 }
 
 /// What the speculative pass runs (the app's runner does the same with its
-/// dictionary and speaker profiles).
+/// dictionary and speaker profiles). The LLM runs unbudgeted here: it's ahead
+/// of the release, and the release's own budget decides what it waits for.
 fn spec_runner(e: &Eng) -> tachys::Runner<core::Heard> {
-    let (stt, spk, llm) = (e.stt.clone(), e.spk.clone(), e.llm.clone());
+    let (stt, spk, llm, mode, spk_release) = (e.stt.clone(), e.spk.clone(), e.llm.clone(), e.mode, e.spk_release);
     Arc::new(move |input: &[f32], cancel: &AtomicBool| {
-        let h = core::hear(&stt, Some(&spk), input, true).ok()?;
+        let h = core::hear(&stt, if spk_release { Some(&spk) } else { None }, input, true).ok()?;
         if cancel.load(Ordering::SeqCst) || h.raw.trim().is_empty() {
             return Some(h);
         }
         let cmd = text::apply_voice_commands(&h.raw, &[]);
         let (working, _) = text::correct_vocabulary(&cmd.text, &[], &HashMap::new());
-        if wants_llm(&working) {
+        if mode.llm() && wants_llm(&working) {
             let req = llm::Request { text: &working, style: Style::Casual, app: "Notepad", vocab: &[], fixes: &[] };
             llm.cleanup_with(&req, cancel).ok()?;
         }
@@ -374,34 +368,9 @@ fn spec_runner(e: &Eng) -> tachys::Runner<core::Heard> {
     })
 }
 
-/// v0.1.7's launch warm-up: the three models load side by side, the speech
-/// model gets a warm-up decode, the LLM evaluates its fixed prompt.
-fn new_warm(e: &Eng) -> std::thread::JoinHandle<Value> {
-    let (stt, spk, llm) = (e.stt.clone(), e.spk.clone(), e.llm.clone());
-    std::thread::spawn(move || {
-        let t0 = Instant::now();
-        let a = std::thread::spawn(move || {
-            let _ = stt.warm();
-            ms(t0)
-        });
-        let b = std::thread::spawn(move || {
-            let _ = spk.ensure_loaded();
-            ms(t0)
-        });
-        let c = std::thread::spawn(move || {
-            let _ = llm.warm_up();
-            ms(t0)
-        });
-        json!({ "stt_ready_ms": round1(a.join().unwrap()), "speaker_ready_ms": round1(b.join().unwrap()), "llm_ready_ms": round1(c.join().unwrap()) })
-    })
-}
-
-struct NewTake {
-    out: TakeOut,
-    outcome: tachys::Outcome,
-}
-
-fn take_new(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate: bool, rewarm: bool) -> NewTake {
+/// Play `clip` (+ `quiet` seconds of held quiet) into a live buffer in real
+/// time with the live preview running as in the app, then release.
+fn take(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate: bool, rewarm: bool) -> NewTake {
     audio_env(true);
     e.llm.clear_memo(); // each take starts cold, like a new sentence would
     let mut a = clip.to_vec();
@@ -409,7 +378,6 @@ fn take_new(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate
     let native = upsample(&a);
     let live = audio::Live { buf: Arc::new(Mutex::new(Vec::new())), rate: MIC_RATE };
     if rewarm {
-        // Press after a long idle: re-warm in the background while they talk.
         let (stt, llm) = (e.stt.clone(), e.llm.clone());
         std::thread::spawn(move || {
             let _ = stt.warm();
@@ -420,10 +388,8 @@ fn take_new(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate
     tach.watch();
     let stop = Arc::new(AtomicBool::new(false));
     {
-        let live = live.clone();
-        let stop = stop.clone();
-        let stt = e.stt.clone();
-        let tach = tach.clone();
+        let (live, stop, stt, tach) = (live.clone(), stop.clone(), e.stt.clone(), tach.clone());
+        let (secs, every) = e.partials;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
             let mut seen = 0;
@@ -431,10 +397,10 @@ fn take_new(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate
                 let ep = tach.voice_epoch();
                 if stt.is_loaded() && !tach.busy() && ep != seen {
                     seen = ep;
-                    let snap = live.snapshot_16k(12.0);
+                    let snap = live.snapshot_16k(secs);
                     let _ = stt.try_transcribe(&snap);
                 }
-                std::thread::sleep(Duration::from_millis(650));
+                std::thread::sleep(Duration::from_millis(every));
             }
         });
     }
@@ -444,27 +410,32 @@ fn take_new(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate
     let samples = std::mem::take(&mut *live.buf.lock().unwrap());
     let (input, heard, outcome) = tach.finish(&samples);
     let mut st = Stages { vad: outcome.vad_ms, ..Default::default() };
-    let text = new_core(e, &input, heard, &mut st);
+    let text = core_text(e, &input, heard, &mut st);
     NewTake { out: TakeOut { release_ms: ms(release), text, stages: st }, outcome }
-}
-
-fn make_eng(a: &Args, legacy: bool) -> Eng {
-    let parakeet = a.models.join("parakeet-tdt-0.6b-v2-int8");
-    let spk_path = a.models.join("3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx");
-    let e = Eng { stt: Arc::new(stt::Stt::new(&parakeet)), spk: Arc::new(speaker::SpeakerId::new(&spk_path)), llm: Arc::new(llm::Llm::new(a.llm.clone())) };
-    if legacy {
-        e.stt.set_threads(stt::legacy_threads());
-        e.llm.set_opts(llm::Opts::legacy());
-    }
-    e
 }
 
 fn stage_summary(v: &[Stages]) -> Value {
     let col = |f: fn(&Stages) -> f64| -> Vec<f64> { v.iter().map(f).collect() };
     json!({
-        "vad": summary(&col(|s| s.vad)), "resample": summary(&col(|s| s.resample)), "stt": summary(&col(|s| s.stt)), "speaker": summary(&col(|s| s.speaker)),
-        "llm": summary(&col(|s| s.llm)), "punct": summary(&col(|s| s.punct)), "llm_ran": v.iter().filter(|s| s.llm_ran).count(), "n": v.len()
+        "vad": summary(&col(|s| s.vad)), "stt": summary(&col(|s| s.stt)), "speaker": summary(&col(|s| s.speaker)),
+        "llm": summary(&col(|s| s.llm)), "punct": summary(&col(|s| s.punct)), "llm_ran": v.iter().filter(|s| s.llm_ran).count(),
+        "llm_fallback": v.iter().filter(|s| s.llm_fallback).count(), "n": v.len()
     })
+}
+
+fn path_of(m: &str) -> PathKind {
+    if m == "legacy" || m == "v017" {
+        PathKind::V017
+    } else {
+        PathKind::New
+    }
+}
+
+/// Resolve v0.1.8's mode the way the app does: the Speed setting (HALO_SPEED,
+/// default "auto") against the measured tier.
+fn resolve_mode(tier: Option<hw::Tier>) -> hw::Mode {
+    let setting = std::env::var("HALO_SPEED").unwrap_or_else(|_| "auto".into());
+    hw::Mode::resolve(&setting, tier.unwrap_or_else(|| hw::detect().static_tier()))
 }
 
 // ------------------------------------------------------------------ main
@@ -472,21 +443,19 @@ fn stage_summary(v: &[Stages]) -> Value {
 fn cold_main(a: &Args) {
     // A fresh process: first press right after launch, models loading while the user talks.
     let clips = load_clips(&a.bench);
-    let legacy = a.mode == "legacy";
-    let e = make_eng(a, legacy);
+    let mut e = make_eng(a, path_of(&a.mode));
+    if e.path == PathKind::New {
+        e.mode = resolve_mode(None); // tier timings aren't in yet on a first press
+        e.partials = hw::partials(hw::detect().static_tier());
+    }
     let vadm = vad_model();
     let t_launch = Instant::now();
-    let (warm, r) = if legacy {
-        let w = legacy_warm(&e);
-        (w, take_legacy(&e, &clips[0].audio, 0.6, 1))
-    } else {
-        let w = new_warm(&e);
-        (w, take_new(&e, &vadm, &clips[0].audio, 0.6, 1, true, false).out)
-    };
+    let w = warm(&e);
+    let r = take(&e, &vadm, &clips[0].audio, 0.6, 1, true, false).out;
     let total = ms(t_launch);
-    let load = warm.join().unwrap();
+    let (load, _) = w.join().unwrap();
     eprintln!("[bench] cold {}: first press release->text {:.0} ms, launch->text {:.0} ms, load {}", a.mode, r.release_ms, total, load);
-    let out = json!({ "mode": a.mode, "release_to_text_ms": round1(r.release_ms), "launch_to_text_ms": round1(total), "text": r.text, "load": load, "stages": format!("{:?}", r.stages) });
+    let out = json!({ "mode": a.mode, "speed_mode": e.mode, "release_to_text_ms": round1(r.release_ms), "launch_to_text_ms": round1(total), "text": r.text, "load": load, "stages": format!("{:?}", r.stages) });
     std::fs::write(&a.out, serde_json::to_string_pretty(&out).unwrap()).unwrap();
     std::process::exit(0);
 }
@@ -510,19 +479,20 @@ fn main() {
     let clips = load_clips(&a.bench);
     let cleanup_set = load_cleanup(&a.bench);
     let vadm = vad_model();
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
-    eprintln!("[bench] {} clips, {} cleanup texts, {} logical / {} physical CPUs, llm {}", clips.len(), cleanup_set.len(), cores, halo_engine::physical_cores(), a.llm.display());
-    let old = make_eng(&a, true);
-    let new = make_eng(&a, false);
-    for (name, e) in [("legacy", &old), ("new", &new)] {
-        let _ = e.stt.ensure_loaded();
-        let _ = e.spk.ensure_loaded();
-        let _ = e.llm.warm_up();
-        eprintln!("[bench] {name}: stt threads {}, llm {:?}", e.stt.threads(), e.llm.opts());
-    }
+    let h = hw::detect();
+    eprintln!("[bench] {} clips, {} cleanup texts, hw {:?}, llm {}", clips.len(), cleanup_set.len(), h, a.llm.display());
+    let old = make_eng(&a, PathKind::V017);
+    let mut new = make_eng(&a, PathKind::New);
+    let (old_load, _) = warm(&old).join().unwrap();
+    let (new_load, tier) = warm(&new).join().unwrap();
+    new.mode = resolve_mode(tier);
+    let tier = tier.unwrap_or_else(|| h.static_tier());
+    new.partials = hw::partials(tier);
+    eprintln!("[bench] v0.1.7: stt threads {}, llm {:?} | v0.1.8: stt threads {}, llm {:?}, tier {:?}, mode {:?}, speaker at release {}, load {}", old.stt.threads(), old.llm.opts(), new.stt.threads(), new.llm.opts(), tier, new.mode, new.spk_release, new_load);
     let mut out = json!({
-        "label": a.label, "os": std::env::consts::OS, "logical_cpus": cores, "physical_cpus": halo_engine::physical_cores(),
+        "label": a.label, "os": std::env::consts::OS, "hw": h, "tier": tier, "mode": new.mode, "speaker_at_release": new.spk_release,
         "llm": a.llm.file_name().map(|f| f.to_string_lossy().to_string()),
+        "warm": { "legacy": old_load, "new": new_load },
         "threads": { "legacy": { "stt": old.stt.threads(), "llm": old.llm.opts().threads }, "new": { "stt": new.stt.threads(), "llm": new.llm.opts().threads } }
     });
     let mut fail: Vec<String> = vec![];
@@ -534,19 +504,16 @@ fn main() {
     for (i, c) in clips.iter().enumerate() {
         let order: [&str; 2] = if i % 2 == 0 { ["legacy", "new"] } else { ["new", "legacy"] };
         for m in order {
+            let e = if m == "legacy" { &old } else { &new };
+            e.llm.clear_memo();
             let mut st = Stages::default();
             let t = Instant::now();
-            let hyp = if m == "legacy" {
-                legacy_core(&old, &c.audio, &mut st)
-            } else {
-                // Same canonical input the release builds (VAD-trimmed tail).
-                let tv = Instant::now();
-                let mut tr = vad::VadTracker::new(&vadm, 16_000).unwrap();
-                tr.push(&c.audio);
-                let input = vad::canonical_input(&c.audio, 16_000, tr.cut_native().filter(|x| *x < c.audio.len()));
-                st.vad = ms(tv);
-                new_core(&new, &input, None, &mut st)
-            };
+            let tv = Instant::now();
+            let mut tr = vad::VadTracker::new(&vadm, 16_000).unwrap();
+            tr.push(&c.audio);
+            let input = vad::canonical_input(&c.audio, 16_000, tr.cut_native().filter(|x| *x < c.audio.len()));
+            st.vad = ms(tv);
+            let hyp = core_text(e, &input, None, &mut st);
             let total = ms(t);
             let (er, n) = word_errors(&c.refr, &hyp);
             let r = res.entry(m).or_default();
@@ -569,7 +536,7 @@ fn main() {
     out["accuracy"] = Value::Object(acc);
     out["stages_batch"] = Value::Object(stages);
 
-    // Accuracy guard: v0.1.7 WER within 0.5 points of the v0.1.6 baseline.
+    // Accuracy guard: v0.1.8 WER within 0.5 points of the baseline (v0.1.7's own WER).
     let new_wer = out["accuracy"]["new"]["wer_percent"].as_f64().unwrap_or(100.0);
     let legacy_wer = out["accuracy"]["legacy"]["wer_percent"].as_f64().unwrap_or(100.0);
     let base_wer = a.baseline.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["wer_percent"][std::env::consts::OS].as_f64().or(v["wer_percent"]["any"].as_f64()));
@@ -590,11 +557,12 @@ fn main() {
     for (i, c) in clips.iter().take(n).enumerate() {
         for (quiet, label) in [(1.0f32, "pause"), (0.0, "nopause")] {
             let seed = 100 + i as u64 * 10 + (quiet as u64);
-            let l = take_legacy(&old, &c.audio, quiet, seed);
-            let on = take_new(&new, &vadm, &c.audio, quiet, seed, true, false);
-            let off = take_new(&new, &vadm, &c.audio, quiet, seed, false, false);
-            eprintln!("[bench] take {} {label}: legacy {:.0} ms | tachys on {:.0} ms (hit {}, waited {:.0}) | off {:.0} ms", c.id, l.release_ms, on.out.release_ms, on.outcome.hit, on.outcome.waited_ms, off.out.release_ms);
-            if on.out.text != off.out.text {
+            let l = take(&old, &vadm, &c.audio, quiet, seed, true, false);
+            let on = take(&new, &vadm, &c.audio, quiet, seed, true, false);
+            let off = take(&new, &vadm, &c.audio, quiet, seed, false, false);
+            eprintln!("[bench] take {} {label}: v0.1.7 {:.0} ms | v0.1.8 tachys on {:.0} ms (hit {}, waited {:.0}) | off {:.0} ms", c.id, l.out.release_ms, on.out.release_ms, on.outcome.hit, on.outcome.waited_ms, off.out.release_ms);
+            // A budget fallback depends on timing, so only compare takes where neither fell back.
+            if on.out.text != off.out.text && !on.out.stages.llm_fallback && !off.out.stages.llm_fallback {
                 mismatches.push(json!({ "id": c.id, "case": label, "on": on.out.text, "off": off.out.text }));
             }
             if quiet > 0.0 {
@@ -604,10 +572,10 @@ fn main() {
                 }
             }
             let (lv, onv, offv) = if quiet > 0.0 { (&mut t_legacy.0, &mut t_on.0, &mut t_off.0) } else { (&mut t_legacy.1, &mut t_on.1, &mut t_off.1) };
-            lv.push(l.release_ms);
+            lv.push(l.out.release_ms);
             onv.push(on.out.release_ms);
             offv.push(off.out.release_ms);
-            t_legacy.2.push(l.stages);
+            t_legacy.2.push(l.out.stages);
             t_on.2.push(on.out.stages);
             t_off.2.push(off.out.stages);
         }
@@ -625,84 +593,103 @@ fn main() {
         "mismatches": mismatches,
     });
 
-    // 2b. Same takes with the LLM forced on (what disfluent speech costs): Tachys on vs off.
+    // 2b. Same takes with the LLM forced on (what disfluent speech costs):
+    // v0.1.7, v0.1.8 Quality (Tachys on vs off must match), and v0.1.8 in its
+    // resolved mode (Balanced: 1 s budget; Speed: no LLM at all).
     FORCE_LLM.store(true, Ordering::SeqCst);
-    let nf = n.min(6);
-    let (mut f_on, mut f_off, mut f_on_np, mut f_stages) = (vec![], vec![], vec![], vec![]);
+    let nf = n.min(a.forced);
+    let auto_mode = new.mode;
+    let mut f = HashMap::<String, Vec<f64>>::new();
+    let mut f_st = HashMap::<&str, Vec<Stages>>::new();
     let mut f_mism = 0;
     for (i, c) in clips.iter().take(nf).enumerate() {
         let seed = 500 + i as u64;
-        let on = take_new(&new, &vadm, &c.audio, 1.0, seed, true, false);
-        let off = take_new(&new, &vadm, &c.audio, 1.0, seed, false, false);
-        let np = take_new(&new, &vadm, &c.audio, 0.0, seed, true, false);
-        eprintln!("[bench] take {} LLM forced: pause tachys on {:.0} ms (hit {}) / off {:.0} ms / no pause {:.0} ms", c.id, on.out.release_ms, on.outcome.hit, off.out.release_ms, np.out.release_ms);
-        if on.out.text != off.out.text {
-            f_mism += 1;
+        for quiet in [1.0f32, 0.0] {
+            let q = if quiet > 0.0 { "pause" } else { "nopause" };
+            let l = take(&old, &vadm, &c.audio, quiet, seed, true, false);
+            new.mode = hw::Mode::Quality;
+            let qon = take(&new, &vadm, &c.audio, quiet, seed, true, false);
+            let qoff = take(&new, &vadm, &c.audio, quiet, seed, false, false);
+            new.mode = auto_mode;
+            let am = take(&new, &vadm, &c.audio, quiet, seed, true, false);
+            eprintln!("[bench] take {} LLM forced {q}: v0.1.7 {:.0} | v0.1.8 quality on {:.0} / off {:.0} | v0.1.8 {:?} {:.0} ms (fallback {})", c.id, l.out.release_ms, qon.out.release_ms, qoff.out.release_ms, auto_mode, am.out.release_ms, am.out.stages.llm_fallback);
+            if qon.out.text != qoff.out.text {
+                f_mism += 1;
+            }
+            for (k, t) in [("legacy", &l), ("quality_on", &qon), ("quality_off", &qoff), ("auto", &am)] {
+                f.entry(format!("{k}_{q}")).or_default().push(t.out.release_ms);
+                f_st.entry(k).or_default().push(t.out.stages.clone());
+            }
         }
-        f_on.push(on.out.release_ms);
-        f_off.push(off.out.release_ms);
-        f_on_np.push(np.out.release_ms);
-        f_stages.push(off.out.stages);
     }
+    new.mode = auto_mode;
     FORCE_LLM.store(false, Ordering::SeqCst);
     if f_mism > 0 {
-        fail.push(format!("Tachys on vs off (LLM forced) gave different text in {f_mism} takes"));
+        fail.push(format!("Tachys on vs off (LLM forced, Quality) gave different text in {f_mism} takes"));
     }
-    out["takes_llm_forced"] = json!({ "n": nf, "pause_1s_tachys_on": summary(&f_on), "pause_1s_tachys_off": summary(&f_off), "no_pause_tachys_on": summary(&f_on_np), "stages_off": stage_summary(&f_stages), "on_off_identical": f_mism == 0 });
+    let mut fo = serde_json::Map::new();
+    for (k, v) in &f {
+        fo.insert(k.clone(), summary(v));
+    }
+    for (k, v) in &f_st {
+        fo.insert(format!("stages_{k}"), stage_summary(v));
+    }
+    fo.insert("n".into(), json!(nf));
+    fo.insert("auto_mode".into(), json!(auto_mode));
+    fo.insert("quality_on_off_identical".into(), json!(f_mism == 0));
+    out["takes_llm_forced"] = Value::Object(fo);
 
     // 3. Press after idle (each path idles on its own).
-    let mut idle = serde_json::Map::new();
-    for m in ["legacy", "new"] {
-        std::thread::sleep(Duration::from_secs(a.idle_secs));
-        let (r1, r2) = if m == "legacy" {
-            (take_legacy(&old, &clips[1].audio, 0.0, 7), take_legacy(&old, &clips[1].audio, 0.0, 8))
-        } else {
-            (take_new(&new, &vadm, &clips[1].audio, 0.0, 7, true, true).out, take_new(&new, &vadm, &clips[1].audio, 0.0, 8, true, false).out)
-        };
-        eprintln!("[bench] {m} after {} s idle (no pause): {:.0} ms, right after: {:.0} ms", a.idle_secs, r1.release_ms, r2.release_ms);
-        idle.insert(m.into(), json!({ "release_to_text_ms": round1(r1.release_ms), "next_press_ms": round1(r2.release_ms), "stt_ms": round1(r1.stages.stt), "llm_ms": round1(r1.stages.llm) }));
+    if a.idle_secs > 0 {
+        let mut idle = serde_json::Map::new();
+        for (m, e) in [("legacy", &old), ("new", &new)] {
+            std::thread::sleep(Duration::from_secs(a.idle_secs));
+            let r1 = take(e, &vadm, &clips[1].audio, 0.0, 7, true, true).out;
+            let r2 = take(e, &vadm, &clips[1].audio, 0.0, 8, true, false).out;
+            eprintln!("[bench] {m} after {} s idle (no pause): {:.0} ms, right after: {:.0} ms", a.idle_secs, r1.release_ms, r2.release_ms);
+            idle.insert(m.into(), json!({ "release_to_text_ms": round1(r1.release_ms), "next_press_ms": round1(r2.release_ms), "stt_ms": round1(r1.stages.stt), "llm_ms": round1(r1.stages.llm) }));
+        }
+        out["after_idle"] = json!({ "idle_secs": a.idle_secs, "legacy": idle["legacy"], "new": idle["new"] });
     }
-    out["after_idle"] = json!({ "idle_secs": a.idle_secs, "legacy": idle["legacy"], "new": idle["new"] });
 
-    // 4. Cleanup stage on dictation-style text: legacy decoding vs prompt-lookup, gate off vs on, per model size.
-    let mut models = vec![(a.llm.clone(), None)];
+    // 4. Cleanup stage on dictation-style text (bench/cleanup.tsv), per model
+    // size: rule-based only, v0.1.7 decoding, v0.1.8 decoding, v0.1.8 with the
+    // 1 s budget. Quality = WER against a hand-written good cleanup.
+    let mut models = vec![a.llm.clone()];
     if let Some(p) = &a.llm_alt {
-        models.push((p.clone(), Some(Arc::new(llm::Llm::new(p.clone())))));
+        models.push(p.clone());
     }
     let mut cl = serde_json::Map::new();
-    for (p, alt) in &models {
+    for p in &models {
         let name = p.file_name().unwrap().to_string_lossy().to_string();
-        let (m_old, m_new) = match alt {
-            None => (old.llm.clone(), new.llm.clone()),
-            Some(m) => (m.clone(), m.clone()),
-        };
+        let m = Arc::new(llm::Llm::new(p.clone()));
         let mut per = serde_json::Map::new();
-        let mut agree = 0;
-        let mut plain_outs: Vec<String> = vec![];
-        for variant in ["legacy", "new", "new+gate"] {
-            let m = if variant == "legacy" { &m_old } else { &m_new };
-            if alt.is_some() {
-                m.set_opts(if variant == "legacy" { llm::Opts::legacy() } else { llm::Opts { memo: false, ..llm::Opts::default() } });
-            } else if variant != "legacy" {
-                m.set_opts(llm::Opts { memo: false, ..llm::Opts::default() });
+        for variant in ["rules", "v017", "v018", "v018_budget"] {
+            match variant {
+                "v017" => m.set_opts(llm::Opts { memo: false, ..llm::Opts::v017() }),
+                _ => m.set_opts(llm::Opts { memo: false, ..llm::Opts::default() }),
             }
-            let _ = m.warm_up();
+            if variant != "rules" {
+                let _ = m.warm_up();
+            }
             let mut times = vec![];
-            let (mut e_sum, mut n_sum, mut ran) = (0, 0, 0);
+            let (mut e_sum, mut n_sum, mut ran, mut fell) = (0, 0, 0, 0);
             let mut outs = vec![];
-            for (k, (inp, want)) in cleanup_set.iter().enumerate() {
+            for (inp, want) in cleanup_set.iter() {
                 let t = Instant::now();
-                let gate = variant != "new+gate" || text::needs_llm(inp, Style::Casual);
+                let gate = variant != "rules" && text::needs_llm(inp, Style::Casual);
                 let mut w = inp.clone();
                 if gate {
                     ran += 1;
                     let req = llm::Request { text: inp, style: Style::Casual, app: "Notepad", vocab: &[], fixes: &[] };
-                    w = m.cleanup(&req).unwrap_or_else(|_| inp.clone());
-                }
-                if variant == "legacy" {
-                    plain_outs.push(w.clone());
-                } else if variant == "new" && plain_outs.get(k) == Some(&w) {
-                    agree += 1;
+                    if variant == "v018_budget" {
+                        match m.cleanup_within(&req, Duration::from_millis(hw::LLM_BUDGET_MS)) {
+                            llm::Within::Done(c) => w = c,
+                            _ => fell += 1,
+                        }
+                    } else {
+                        w = m.cleanup(&req).unwrap_or_else(|_| inp.clone());
+                    }
                 }
                 w = text::strip_fillers(&w);
                 w = text::grammar_check(&w, Style::Casual).text;
@@ -712,13 +699,13 @@ fn main() {
                 n_sum += nn;
                 outs.push(json!({ "in": inp, "out": w, "errors": er, "llm": gate }));
             }
-            eprintln!("[bench] cleanup {name} {variant}: p50 {:.0} p95 {:.0} ms, cleanup WER {:.1}%, LLM ran {ran}/{}", pct(&times, 50.0), pct(&times, 95.0), 100.0 * e_sum as f64 / n_sum as f64, cleanup_set.len());
-            per.insert(variant.into(), json!({ "ms": summary(&times), "cleanup_wer_percent": round1(100.0 * e_sum as f64 / n_sum.max(1) as f64), "llm_ran": ran, "outputs": outs }));
+            let wer = round1(100.0 * e_sum as f64 / n_sum.max(1) as f64);
+            eprintln!("[bench] cleanup {name} {variant}: p50 {:.0} p95 {:.0} ms, cleanup WER {wer:.1}%, LLM ran {ran}/{} (budget fallbacks {fell})", pct(&times, 50.0), pct(&times, 95.0), cleanup_set.len());
+            per.insert(variant.into(), json!({ "ms": summary(&times), "cleanup_wer_percent": wer, "llm_ran": ran, "budget_fallbacks": fell, "calib": m.calib(), "outputs": outs }));
         }
-        per.insert("new_same_output_as_legacy".into(), json!(format!("{agree}/{}", cleanup_set.len())));
         cl.insert(name, Value::Object(per));
+        m.unload();
     }
-    new.llm.set_opts(llm::Opts::default());
     out["cleanup_text"] = Value::Object(cl);
 
     out["fail"] = json!(fail);
@@ -778,7 +765,7 @@ fn llm_main() {
     let mut base: Vec<String> = vec![];
     for threads in [logical.min(8), physical.clamp(2, 8)] {
         for k in [0usize, 4, 10] {
-            m.set_opts(llm::Opts { threads, lookahead: k, memo: false });
+            m.set_opts(llm::Opts { threads, lookahead: k, memo: false, tight_cap: true });
             let _ = m.warm_up();
             let _ = m.take_stats();
             let mut times = vec![];

@@ -102,7 +102,7 @@ const db = {
     app_styles: { 'google-docs': 'formal', winword: 'formal', 'word-web': 'formal', outlook: 'formal', gmail: 'formal', discord: 'casual', slack: 'casual', whatsapp: 'casual' },
     search_mode: 'strip', pill_edge: 'bottom', pill_pos: 0.5, pill_idle: true, pill_locked: false, theme: 'dark', accent: 'aurora', reduce_motion: false,
     history_days: 0, keep_audio: false, audio_days: 7, autostart: true, restore_clipboard: true,
-    layers: { speaker: true, cleanup: true, grammar: true, smart_insert: true }, llm_size: '1.5b', auto_speaker: true, onboarded: true, user_name: 'Daniel', paused: false, hotkey_label: 'Right Alt',
+    layers: { speaker: true, cleanup: true, grammar: true, smart_insert: true }, llm_size: '1.5b', speed: 'auto', auto_speaker: true, onboarded: true, user_name: 'Daniel', paused: false, hotkey_label: 'Right Alt',
   },
   speakers: [
     { id: 1, name: 'Daniel', color: '#ffcf6b', is_me: true, samples: 312, learned_min: 42, level: 4, progress: 0.4, to_next_min: 18, style: 'auto', corrections: 9, vocab: ['VEXcode', 'PID', 'odometry', 'Ridge', 'drivetrain', 'ratchet'], words: 48213, dictations: 1106, last_used: Date.now() },
@@ -135,7 +135,7 @@ const lastLatency = () => db.history[db.history.length - 1].latency;
 function modelsStatus() {
   return {
     models: SPECS.map(([id, name, size]) => ({ id, name, size, ready: !!db.models[id].ready, partial: db.models[id].partial || 0, disk: db.models[id].ready ? size : 0, loaded: !!db.models[id].loaded, downloading: !!db.models[id].downloading, queued: false })),
-    llm_size: db.settings.llm_size, layers: db.settings.layers, latency: lastLatency(), compute: 'CPU', threads: 8, models_dir: 'C:\\Users\\Daniel\\AppData\\Roaming\\app.halo.dictation\\models',
+    llm_size: db.settings.llm_size, speed: db.settings.speed, speed_effective: db.settings.speed === 'auto' || !db.settings.speed ? 'balanced' : db.settings.speed, tier: 'mid', layers: db.settings.layers, latency: lastLatency(), compute: 'CPU', threads: 8, models_dir: 'C:\\Users\\Daniel\\AppData\\Roaming\\app.halo.dictation\\models',
   };
 }
 

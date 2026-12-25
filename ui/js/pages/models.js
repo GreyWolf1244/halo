@@ -26,11 +26,14 @@ export async function render(el, ctx) {
   const L = status.latency || {};
   const lay = status.layers;
   const llm = M(LLM_IDS[status.llm_size]);
+  // Speed / Balanced / Quality (v0.1.8). Auto follows the hardware check.
+  const SPEED_HINT = { speed: 'rule-based cleanup only, text goes in right away', balanced: 'the model cleans up only when it fits in about a second', quality: 'the model cleans up whenever the text needs it' };
+  const speedRow = () => `<div class="row" style="gap:6px;flex-wrap:wrap">${[['auto', 'Auto'], ['speed', 'Speed'], ['balanced', 'Balanced'], ['quality', 'Quality']].map(([v, l]) => `<button class="pillb ${(status.speed || 'auto') === v ? 'on' : ''}" data-speed="${v}">${l}</button>`).join('')}</div><div class="k n mt8">${(status.speed || 'auto') === 'auto' ? `Auto picked ${esc((status.speed_effective || 'balanced').replace(/^./, (c) => c.toUpperCase()))} for this computer · ` : ''}${esc(SPEED_HINT[status.speed_effective] || '')}</div>`;
   const layers = [
     { n: 1, role: 'Speech → text', name: 'Parakeet TDT 0.6B v2', meta: `NVIDIA · English · int8 · ${fmtBytes(M('stt').size)} download`, ms: L.stt, col: '#5ff5dc', key: null, on: true, model: M('stt'), opts: '' },
     { n: 2, role: 'Who is talking', name: 'Speaker ID (3D-Speaker ERes2Net)', meta: `runs alongside layer 1 · ${fmtBytes(M('speaker').size)}`, ms: L.speaker, col: '#ffcf6b', key: 'speaker', on: lay.speaker, model: M('speaker'), opts: '' },
     { n: 3, role: 'Clean up', name: llm.name, meta: `removes fillers, fixes wording · ${fmtBytes(llm.size)} · llama.cpp`, ms: L.clean, col: '#9b7bff', key: 'cleanup', on: lay.cleanup, model: llm,
-      opts: `<div class="row" style="gap:6px">${[['0.5b', 'Light'], ['1.5b', 'Balanced'], ['3b', 'Thorough']].map(([v, l]) => `<button class="pillb ${status.llm_size === v ? 'on' : ''}" data-size="${v}" title="${esc(M(LLM_IDS[v]).name)} · ${fmtBytes(M(LLM_IDS[v]).size)}">${l}${M(LLM_IDS[v]).ready ? '' : ' ↓'}</button>`).join('')}</div>` },
+      opts: `${speedRow()}<div class="row mt8" style="gap:6px">${[['0.5b', 'Light'], ['1.5b', 'Balanced'], ['3b', 'Thorough']].map(([v, l]) => `<button class="pillb ${status.llm_size === v ? 'on' : ''}" data-size="${v}" title="${esc(M(LLM_IDS[v]).name)} · ${fmtBytes(M(LLM_IDS[v]).size)}">${l}${M(LLM_IDS[v]).ready ? '' : ' ↓'}</button>`).join('')}</div>` },
     { n: 4, role: 'Punctuation & grammar', name: 'Built-in checker', meta: 'spacing, capitals, “i” → “I”, doubled words, end punctuation · no download', ms: L.check, col: '#ff8ad8', key: 'grammar', on: lay.grammar, model: null, opts: '' },
     { n: 5, role: 'Insert', name: 'Smart typing', meta: 'UI Automation · Docs-safe paste · search-box detection', ms: L.insert, col: '#7ef0dc', key: 'smart_insert', on: lay.smart_insert, model: null, opts: '' },
   ];
@@ -61,6 +64,8 @@ export async function render(el, ctx) {
     const dl = t.closest('[data-dl]'); if (dl) { await ctx.call('model_download', { ids: [dl.dataset.dl] }); return render(el, ctx); }
     if (t.closest('#dlall')) { await ctx.call('model_download', { ids: needed }); return render(el, ctx); }
     if (t.closest('[data-cancel]')) { await ctx.call('model_cancel'); return; }
+    const sp = t.closest('[data-speed]');
+    if (sp) { await ctx.setSettings({ speed: sp.dataset.speed }); return render(el, ctx); }
     const sz = t.closest('[data-size]');
     if (sz) { await ctx.setSettings({ llm_size: sz.dataset.size }); if (!M(LLM_IDS[sz.dataset.size]).ready) await ctx.call('model_download', { ids: [LLM_IDS[sz.dataset.size]] }); return render(el, ctx); }
     const tg = t.closest('[data-tog]');

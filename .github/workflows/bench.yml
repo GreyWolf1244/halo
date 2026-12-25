@@ -20,7 +20,16 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-22.04]
+        weak: [false]
+        include:
+          # A weak laptop: 2 CPUs (taskset) and HALO_CORES=2, Linux AppImage path.
+          - os: ubuntu-22.04
+            weak: true
     runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ matrix.weak && 'Linux-weak2' || (matrix.os == 'windows-latest' && 'Windows' || 'Linux') }}
+      PIN: ${{ matrix.weak && 'taskset -c 0,1' || '' }}
+      HALO_CORES: ${{ matrix.weak && '2' || '' }}
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
@@ -76,7 +85,7 @@ jobs:
           mkdir -p bench-out
           for i in 1 2 3; do
             for m in legacy new; do
-              crates/halo-engine/target/release/halo-bench cold --mode $m --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${RUNNER_OS}-cold-$m-$i.json"
+              $PIN crates/halo-engine/target/release/halo-bench cold --mode $m --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${TAG}-cold-$m-$i.json"
             done
           done
 
@@ -84,22 +93,26 @@ jobs:
         shell: bash
         run: |
           mkdir -p bench-out
-          crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --llm-alt bench-models/qwen2.5-0.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${RUNNER_OS}.json" --label "${GITHUB_SHA::7}" $( [ -f bench/baseline.json ] && echo --baseline bench/baseline.json )
+          if [ "${{ matrix.weak }}" = true ]; then
+            $PIN crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${TAG}.json" --label "${GITHUB_SHA::7}-weak2" --takes 8 --forced 4 --idle 0 --baseline bench/baseline.json
+          else
+            crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --llm-alt bench-models/qwen2.5-0.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${TAG}.json" --label "${GITHUB_SHA::7}" $( [ -f bench/baseline.json ] && echo --baseline bench/baseline.json )
+          fi
 
       - name: Cleanup-stage grid (threads x prompt-lookup draft length), both model sizes
-        if: always()
+        if: always() && !matrix.weak
         continue-on-error: true
         shell: bash
         run: |
           for m in qwen2.5-1.5b-instruct-q4_k_m.gguf qwen2.5-0.5b-instruct-q4_k_m.gguf; do
-            crates/halo-engine/target/release/halo-bench llm bench-models/$m bench 2>&1 | tee -a "bench-out/${RUNNER_OS}-llm-grid.txt"
+            crates/halo-engine/target/release/halo-bench llm bench-models/$m bench 2>&1 | tee -a "bench-out/${TAG}-llm-grid.txt"
           done
 
       - name: Microphone probe (separate process; runners may have no audio device)
-        if: always()
+        if: always() && !matrix.weak
         continue-on-error: true
         shell: bash
-        run: crates/halo-engine/target/release/halo-bench mic "bench-out/${RUNNER_OS}-mic.json"
+        run: crates/halo-engine/target/release/halo-bench mic "bench-out/${TAG}-mic.json"
 
       - name: Results
         if: always()
@@ -109,5 +122,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bench-${{ runner.os }}
+          name: bench-${{ matrix.weak && 'Linux-weak2' || runner.os }}
           path: bench-out/

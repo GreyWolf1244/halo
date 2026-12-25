@@ -48,6 +48,10 @@ pub struct AppState {
     pub overlay: overlay::OverlayState,
     pub hook_error: Mutex<Option<String>>,
     pub last_latency: Mutex<db::Latency>,
+    /// Hardware tier: from CPU/memory at launch, refined by the warm-up timings.
+    pub tier: Mutex<halo_engine::hw::Tier>,
+    /// What the warm-up measured (speech model real-time factor, LLM speed), for Settings > Models.
+    pub hw_measured: Mutex<serde_json::Value>,
     /// Hotkey events from the hook and from the page, handled in order on one thread.
     pub key_tx: Mutex<Option<std::sync::mpsc::Sender<(platform::HotkeyEvent, pipeline::KeySource)>>>,
 }
@@ -109,7 +113,11 @@ pub fn warm(app: &AppHandle) {
         let size = st.settings.lock().unwrap().llm_size.clone();
         let cleanup_on = st.settings.lock().unwrap().layers.cleanup;
         let (stt_ok, spk_ok) = (models::is_ready(&st.models_dir, &models::STT), models::is_ready(&st.models_dir, &models::SPEAKER));
-        let llm_ok = cleanup_on && models::is_ready(&st.models_dir, models::llm_for(&size));
+        // Speed mode (auto on a weak machine) never calls the cleanup model, so
+        // don't spend memory and CPU loading it at launch.
+        let speed = st.settings.lock().unwrap().speed.clone();
+        let wants_llm = halo_engine::hw::Mode::resolve(&speed, *st.tier.lock().unwrap()).llm();
+        let llm_ok = cleanup_on && wants_llm && models::is_ready(&st.models_dir, models::llm_for(&size));
         let (stt, spk, llm) = (st.stt.clone(), st.spk.clone(), st.llm.clone());
         std::thread::scope(|sc| {
             if stt_ok {
@@ -132,6 +140,16 @@ pub fn warm(app: &AppHandle) {
                 });
             }
         });
+        // Hardware check (v0.1.8): one timed 3 s decode once everything is
+        // loaded (the LLM timed itself during its warm-up). A weak machine
+        // drops to the Speed tier, which "auto" turns into rule-based cleanup.
+        let rtf = if stt_ok { stt.measure_rtf(3.0) } else { None };
+        let calib = if llm_ok { llm.calib() } else { None };
+        let hw = halo_engine::hw::detect();
+        let tier = hw.tier(rtf, calib.map(|c| c.decode_ms_per_token));
+        *st.tier.lock().unwrap() = tier;
+        *st.hw_measured.lock().unwrap() = serde_json::json!({ "stt_rtf": rtf, "llm": calib, "hw": hw, "tier": tier });
+        eprintln!("[halo] hardware: {hw:?}, speech model {rtf:?}x real time, llm {calib:?} -> tier {tier:?}");
         let _ = app.emit("halo://models-changed", ());
     });
 }
@@ -188,6 +206,8 @@ pub fn run() {
                 overlay: overlay::OverlayState::default(),
                 hook_error: Mutex::new(None),
                 last_latency: Mutex::new(db::Latency::default()),
+                tier: Mutex::new(halo_engine::hw::detect().static_tier()),
+                hw_measured: Mutex::new(serde_json::Value::Null),
                 key_tx: Mutex::new(None),
             };
             state.overlay.locked.store(settings.pill_locked, Ordering::SeqCst);

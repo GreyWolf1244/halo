@@ -34,7 +34,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       TAG: ${{ matrix.weak && format('Linux-weak{0}', matrix.cpus) || (matrix.os == 'windows-latest' && 'Windows' || 'Linux') }}
+      # First-press runs hold one pipeline: 3.5 GB cap. The A/B probe holds the
+      # v0.1.8 and v0.1.9 pipelines in one process, so it gets 2 x 3.5 GB.
       PIN: ${{ matrix.weak && format('scripts/weak-run.sh {0} 3500', matrix.cpus) || '' }}
+      PIN_AB: ${{ matrix.weak && format('scripts/weak-run.sh {0} 7000', matrix.cpus) || '' }}
       HALO_CORES: ${{ matrix.weak && matrix.cpus || '' }}
       HALO_RAM_MB: ${{ matrix.weak && '4096' || '' }}
     timeout-minutes: 100
@@ -101,7 +104,7 @@ jobs:
         run: |
           mkdir -p bench-out
           if [ "${{ matrix.weak }}" = true ]; then
-            $PIN crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${TAG}.json" --label "${GITHUB_SHA::7}-weak${{ matrix.cpus }}" --takes ${{ matrix.cpus == 1 && 6 || 8 }} --forced ${{ matrix.cpus == 1 && 3 || 4 }} --idle 0 --baseline bench/baseline.json
+            $PIN_AB crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${TAG}.json" --label "${GITHUB_SHA::7}-weak${{ matrix.cpus }}" --takes ${{ matrix.cpus == 1 && 6 || 8 }} --forced ${{ matrix.cpus == 1 && 3 || 4 }} --idle 0 --baseline bench/baseline.json
           else
             crates/halo-engine/target/release/halo-bench --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --llm-alt bench-models/qwen2.5-0.5b-instruct-q4_k_m.gguf --bench bench --out "bench-out/${TAG}.json" --label "${GITHUB_SHA::7}" $( [ -f bench/baseline.json ] && echo --baseline bench/baseline.json )
           fi

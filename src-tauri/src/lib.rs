@@ -140,7 +140,7 @@ pub fn warm(app: &AppHandle) {
                 });
             }
         });
-        // Hardware check (v0.1.8): cores and memory, plus the warm-up's own
+        // Hardware check (v0.1.9): cores and memory, plus the warm-up's own
         // timings (speech-model warm-up decode, the LLM's prompt evaluation),
         // so it costs nothing extra. Real dictations refine it (pipeline.rs).
         // A weak machine gets the Low tier, which "auto" makes Speed.

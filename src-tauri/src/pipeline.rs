@@ -255,7 +255,7 @@ fn speaker_wanted(st: &AppState, settings: &crate::settings::Settings) -> bool {
 }
 
 /// Speaker ID at release, beside the speech model. Not on a 2-core machine
-/// (v0.1.8): there the two models would share the same cores and slow the
+/// (v0.1.9): there the two models would share the same cores and slow the
 /// speech model down, so the voice heard by the live chip while the key was
 /// held is used instead.
 fn speaker_at_release(st: &AppState, settings: &crate::settings::Settings) -> bool {

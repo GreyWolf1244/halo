@@ -1,4 +1,4 @@
-//! What kind of computer Halo is running on (v0.1.8), so a weak machine gets
+//! What kind of computer Halo is running on (v0.1.9), so a weak machine gets
 //! a fast default instead of a pipeline sized for a desktop.
 //!
 //! The check is cheap: CPU counts, total memory, and the timings the launch
@@ -72,7 +72,7 @@ impl Hw {
     /// Tier with timings: `stt_rtf` is speech-model seconds per second of
     /// audio (real dictations; the warm-up decode scaled down as a first
     /// guess), `llm_prompt_ms` the cleanup model's prompt cost per token at
-    /// warm-up. Thresholds from the CI runners (v0.1.8): a 2-core runner
+    /// warm-up. Thresholds from the CI runners (v0.1.9): a 2-core runner
     /// measured RTF ~0.36 and ~26 ms/token, a 4-thread one ~0.28 and ~17.
     pub fn tier(&self, stt_rtf: Option<f64>, llm_prompt_ms: Option<f64>) -> Tier {
         let mut t = self.static_tier();

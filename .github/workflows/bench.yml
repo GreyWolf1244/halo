@@ -79,7 +79,7 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then lscpu | head -20; else powershell -c "Get-CimInstance Win32_Processor | Select Name,NumberOfCores,NumberOfLogicalProcessors | Format-List"; fi
 
-      - name: First press after launch (fresh process each, v0.1.6 path and v0.1.7 path alternating)
+      - name: First press after launch (fresh process each, v0.1.8 path and v0.1.9 path alternating)
         shell: bash
         run: |
           mkdir -p bench-out

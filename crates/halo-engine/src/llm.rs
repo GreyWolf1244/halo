@@ -12,7 +12,7 @@
 //! on CPU a batch of k tokens costs about k single steps, so it measured
 //! slower (halo-bench `llm` grid, BENCHMARKS.md) even with ~60% of drafts accepted.
 //!
-//! v0.1.8 (weak machines): the warm-up's prompt evaluation is timed and every
+//! v0.1.9 (weak machines): the warm-up's prompt evaluation is timed and every
 //! real cleanup updates the decode speed, so `estimate_ms` can tell before a
 //! call whether it fits a budget, and `cleanup_within` gives up on a call
 //! that runs past it (the caller inserts the rule-based text instead).
@@ -113,7 +113,7 @@ pub struct Opts {
     pub lookahead: usize,
     /// Remember recent answers (speculative pass -> release).
     pub memo: bool,
-    /// v0.1.8's tight new-token cap (false: v0.1.7's 1.5x + 24).
+    /// v0.1.9's tight new-token cap (false: v0.1.7's 1.5x + 24).
     pub tight_cap: bool,
 }
 
@@ -128,7 +128,7 @@ impl Opts {
         Opts { threads: threads(), lookahead: 0, memo: false, tight_cap: false }
     }
 
-    /// v0.1.7's release path (A/B baseline for v0.1.8).
+    /// v0.1.7's release path (A/B baseline for v0.1.9).
     pub fn v017() -> Self {
         Opts { threads: v017_threads(), lookahead: 0, memo: true, tight_cap: false }
     }
@@ -391,7 +391,7 @@ impl Llm {
         });
     }
 
-    /// Draft length in effect. LOOKAHEAD_AUTO is off: v0.1.8's grid on the
+    /// Draft length in effect. LOOKAHEAD_AUTO is off: v0.1.9's grid on the
     /// 48-sentence set measured draft 4 slower than plain decoding for both
     /// model sizes at 2 and 4 threads (it looked faster on v0.1.7's 12).
     fn lookahead_for(&self, o: Opts) -> usize {

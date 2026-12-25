@@ -14,10 +14,10 @@
 //! and the word error rate on the 40 clips. Insert time is measured by the
 //! app's own UI tests (it needs a desktop and a target app), not here.
 //!
-//! Every measurement is a same-run A/B: "legacy" is v0.1.7's release path as
+//! Every measurement is a same-run A/B: "legacy" is v0.1.8's release path as
 //! released (0.3 s pads, LLM on physical cores, no draft, wide token cap,
 //! speaker ID beside STT, 12 s live preview every 650 ms) and "new" is
-//! v0.1.8's (hardware tier -> Speed / Balanced / Quality, 1 s LLM budget in
+//! v0.1.9's (hardware tier -> Speed / Balanced / Quality, 1 s LLM budget in
 //! Balanced, 0.1 s pads, LLM on all logical CPUs, draft 4 for big models,
 //! tight token cap, no speaker ID at release on 2-core machines, lighter
 //! preview on weak ones).
@@ -219,11 +219,11 @@ fn vad_model() -> PathBuf {
 /// Which release path an engine runs.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PathKind {
-    /// v0.1.7 as released: 0.3 s pads, LLM on physical cores, no draft, wide
+    /// v0.1.8 as released: 0.3 s pads, LLM on physical cores, no draft, wide
     /// token cap, speaker ID beside STT, 12 s live preview every 650 ms, LLM
     /// whenever the gate says so.
     V017,
-    /// v0.1.8: hardware tier -> Speed / Balanced / Quality, 0.1 s pads, LLM on
+    /// v0.1.9: hardware tier -> Speed / Balanced / Quality, 0.1 s pads, LLM on
     /// all logical CPUs, draft 4 for big models, tight cap, 1 s budget in
     /// Balanced, no speaker ID at release on 2-core machines, lighter preview.
     New,
@@ -279,7 +279,7 @@ fn make_eng(a: &Args, path: PathKind) -> Eng {
     e
 }
 
-/// Launch warm-up as each version does it (models side by side). v0.1.8 also
+/// Launch warm-up as each version does it (models side by side). v0.1.9 also
 /// times the speech model and the LLM to pick its tier. Returns load timings
 /// and (for New) the measured tier.
 fn warm(e: &Eng) -> std::thread::JoinHandle<(Value, Option<hw::Tier>)> {
@@ -434,7 +434,7 @@ fn path_of(m: &str) -> PathKind {
     }
 }
 
-/// Resolve v0.1.8's mode the way the app does: the Speed setting (HALO_SPEED,
+/// Resolve v0.1.9's mode the way the app does: the Speed setting (HALO_SPEED,
 /// default "auto") against the measured tier.
 fn resolve_mode(tier: Option<hw::Tier>) -> hw::Mode {
     let setting = std::env::var("HALO_SPEED").unwrap_or_else(|_| "auto".into());
@@ -491,7 +491,7 @@ fn main() {
     new.mode = resolve_mode(tier);
     let tier = tier.unwrap_or_else(|| h.static_tier());
     new.partials = hw::partials(tier);
-    eprintln!("[bench] v0.1.7: stt threads {}, llm {:?} | v0.1.8: stt threads {}, llm {:?}, tier {:?}, mode {:?}, speaker at release {}, load {}", old.stt.threads(), old.llm.opts(), new.stt.threads(), new.llm.opts(), tier, new.mode, new.spk_release, new_load);
+    eprintln!("[bench] v0.1.8: stt threads {}, llm {:?} | v0.1.9: stt threads {}, llm {:?}, tier {:?}, mode {:?}, speaker at release {}, load {}", old.stt.threads(), old.llm.opts(), new.stt.threads(), new.llm.opts(), tier, new.mode, new.spk_release, new_load);
     let mut out = json!({
         "label": a.label, "os": std::env::consts::OS, "hw": h, "tier": tier, "mode": new.mode, "speaker_at_release": new.spk_release,
         "llm": a.llm.file_name().map(|f| f.to_string_lossy().to_string()),
@@ -539,7 +539,7 @@ fn main() {
     out["accuracy"] = Value::Object(acc);
     out["stages_batch"] = Value::Object(stages);
 
-    // Accuracy guard: v0.1.8 WER within 0.5 points of the baseline (v0.1.7's own WER).
+    // Accuracy guard: v0.1.9 WER within 0.5 points of the baseline (v0.1.8's own WER).
     let new_wer = out["accuracy"]["new"]["wer_percent"].as_f64().unwrap_or(100.0);
     let legacy_wer = out["accuracy"]["legacy"]["wer_percent"].as_f64().unwrap_or(100.0);
     let base_wer = a.baseline.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["wer_percent"][std::env::consts::OS].as_f64().or(v["wer_percent"]["any"].as_f64()));
@@ -563,7 +563,7 @@ fn main() {
             let l = take(&old, &vadm, &c.audio, quiet, seed, true, false);
             let on = take(&new, &vadm, &c.audio, quiet, seed, true, false);
             let off = take(&new, &vadm, &c.audio, quiet, seed, false, false);
-            eprintln!("[bench] take {} {label}: v0.1.7 {:.0} ms | v0.1.8 tachys on {:.0} ms (hit {}, waited {:.0}) | off {:.0} ms", c.id, l.out.release_ms, on.out.release_ms, on.outcome.hit, on.outcome.waited_ms, off.out.release_ms);
+            eprintln!("[bench] take {} {label}: v0.1.8 {:.0} ms | v0.1.9 tachys on {:.0} ms (hit {}, waited {:.0}) | off {:.0} ms", c.id, l.out.release_ms, on.out.release_ms, on.outcome.hit, on.outcome.waited_ms, off.out.release_ms);
             // A budget fallback depends on timing, so only compare takes where neither fell back.
             if on.out.text != off.out.text && !on.out.stages.llm_fallback && !off.out.stages.llm_fallback {
                 mismatches.push(json!({ "id": c.id, "case": label, "on": on.out.text, "off": off.out.text }));
@@ -597,7 +597,7 @@ fn main() {
     });
 
     // 2b. Same takes with the LLM forced on (what disfluent speech costs):
-    // v0.1.7, v0.1.8 Quality (Tachys on vs off must match), and v0.1.8 in its
+    // v0.1.8, v0.1.9 Quality (Tachys on vs off must match), and v0.1.9 in its
     // resolved mode (Balanced: 1 s budget; Speed: no LLM at all).
     FORCE_LLM.store(true, Ordering::SeqCst);
     let nf = n.min(a.forced);
@@ -615,7 +615,7 @@ fn main() {
             let qoff = take(&new, &vadm, &c.audio, quiet, seed, false, false);
             new.mode = auto_mode;
             let am = take(&new, &vadm, &c.audio, quiet, seed, true, false);
-            eprintln!("[bench] take {} LLM forced {q}: v0.1.7 {:.0} | v0.1.8 quality on {:.0} / off {:.0} | v0.1.8 {:?} {:.0} ms (fallback {})", c.id, l.out.release_ms, qon.out.release_ms, qoff.out.release_ms, auto_mode, am.out.release_ms, am.out.stages.llm_fallback);
+            eprintln!("[bench] take {} LLM forced {q}: v0.1.8 {:.0} | v0.1.9 quality on {:.0} / off {:.0} | v0.1.9 {:?} {:.0} ms (fallback {})", c.id, l.out.release_ms, qon.out.release_ms, qoff.out.release_ms, auto_mode, am.out.release_ms, am.out.stages.llm_fallback);
             if qon.out.text != qoff.out.text {
                 f_mism += 1;
             }
@@ -656,7 +656,7 @@ fn main() {
     }
 
     // 4. Cleanup stage on dictation-style text (bench/cleanup.tsv), per model
-    // size: rule-based only, v0.1.7 decoding, v0.1.8 decoding, v0.1.8 with the
+    // size: rule-based only, v0.1.8 decoding, v0.1.9 decoding, v0.1.9 with the
     // 1 s budget. Quality = WER against a hand-written good cleanup.
     let mut models = vec![a.llm.clone()];
     if let Some(p) = &a.llm_alt {
@@ -761,7 +761,7 @@ fn mic_probe(new: bool) -> Value {
 fn llm_main() {
     let v: Vec<String> = std::env::args().collect();
     let path = PathBuf::from(&v[2]);
-    // The first 12 sentences (the v0.1.7 set) keep the grid's run time down.
+    // The first 12 sentences (the v0.1.8 set) keep the grid's run time down.
     let set: Vec<(String, String)> = load_cleanup(Path::new(&v[3])).into_iter().take(12).collect();
     let m = llm::Llm::new(path);
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as i32;

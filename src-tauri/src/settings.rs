@@ -54,7 +54,7 @@ pub struct Settings {
     pub layers: Layers,
     /// "0.5b" | "1.5b" | "3b"
     pub llm_size: String,
-    /// Speed / Balanced / Quality (v0.1.8): "auto" | "speed" | "balanced" | "quality".
+    /// Speed / Balanced / Quality (v0.1.9): "auto" | "speed" | "balanced" | "quality".
     /// Auto picks from the hardware check at launch (halo_engine::hw).
     pub speed: String,
     pub auto_speaker: bool,

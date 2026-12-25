@@ -291,7 +291,7 @@ fn strip_fillers_line(text: &str) -> String {
 /// Stutters and restarts the speech model writes out: "the, the intake",
 /// "can you can you send", "I want to, I want to try". The earlier copy goes,
 /// keeping its capital, and takes the later copy's trailing punctuation.
-/// v0.1.8: this is what the rule-based cleanup (Speed mode, or Balanced when
+/// v0.1.9: this is what the rule-based cleanup (Speed mode, or Balanced when
 /// the LLM wouldn't fit in its budget) does without the LLM. Single words in
 /// OK_DOUBLES ("that that", "had had") are left alone unless a comma sits between them.
 fn collapse_repeats(out: &mut Vec<String>) {

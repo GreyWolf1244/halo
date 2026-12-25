@@ -18,7 +18,7 @@ pub struct Stt {
     warm_rtf: std::sync::atomic::AtomicU64,
 }
 
-/// v0.1.8: 0.1 s of silence each side (v0.1.7 used 0.3 s). Less audio for the
+/// v0.1.9: 0.1 s of silence each side (v0.1.7 used 0.3 s). Less audio for the
 /// encoder on every decode; WER on the 40 bench clips was no worse (sandbox
 /// check: 0.74 % vs 0.89 %, speech model alone).
 pub const PAD: usize = 1_600;

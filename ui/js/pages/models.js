@@ -26,7 +26,7 @@ export async function render(el, ctx) {
   const L = status.latency || {};
   const lay = status.layers;
   const llm = M(LLM_IDS[status.llm_size]);
-  // Speed / Balanced / Quality (v0.1.8). Auto follows the hardware check.
+  // Speed / Balanced / Quality (v0.1.9). Auto follows the hardware check.
   const SPEED_HINT = { speed: 'rule-based cleanup only, text goes in right away', balanced: 'the model cleans up only when it fits in about a second', quality: 'the model cleans up whenever the text needs it' };
   const speedRow = () => `<div class="row" style="gap:6px;flex-wrap:wrap">${[['auto', 'Auto'], ['speed', 'Speed'], ['balanced', 'Balanced'], ['quality', 'Quality']].map(([v, l]) => `<button class="pillb ${(status.speed || 'auto') === v ? 'on' : ''}" data-speed="${v}">${l}</button>`).join('')}</div><div class="k n mt8">${(status.speed || 'auto') === 'auto' ? `Auto picked ${esc((status.speed_effective || 'balanced').replace(/^./, (c) => c.toUpperCase()))} for this computer · ` : ''}${esc(SPEED_HINT[status.speed_effective] || '')}</div>`;
   const layers = [

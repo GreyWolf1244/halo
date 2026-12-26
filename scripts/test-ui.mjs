@@ -243,6 +243,19 @@ t('Models > Clean up: Speed / Balanced / Quality row from existing pill buttons,
   assert.ok(src.includes("['1.5b', 'Standard']") && !src.includes("['1.5b', 'Balanced']"), 'one Balanced per card');
 });
 
+t('model downloads: verify/unpack show a moving bar, errors and pauses offer Retry (v0.2.1)', () => {
+  const models = readFileSync(new URL('../ui/js/pages/models.js', import.meta.url), 'utf8');
+  const onb = readFileSync(new URL('../ui/js/pages/onboarding.js', import.meta.url), 'utf8');
+  for (const src of [models, onb]) {
+    assert.ok(src.includes("'Verifying…'") || src.includes('`Verifying… ${'), 'Verifying label');
+    assert.ok(src.includes("'Unpacking…'") || src.includes('`Unpacking… ${'), 'Unpacking label');
+  }
+  assert.ok(!/indet[^\n]*extract|extract[^\n]*indet/.test(models), 'unpack is a real bar, not the indeterminate one');
+  assert.ok(/\? `Retry/.test(models), 'Models shows Retry after an error');
+  assert.ok(onb.includes("['error', 'paused'].includes(st.progress[id]?.phase)"), 'onboarding offers Retry after an error or pause');
+  assert.ok(/progress\[m\.id\][\s\S]{0,200}delete progress\[m\.id\]/.test(models), 'stale progress is dropped on render');
+});
+
 t('Uplink wording and notice rules', () => {
   const inc = { version: '0.1.9', notes: 'x' };
   const base = { current: '0.1.8', supported: true, skipped: '', incoming: null, progress: null, error: null };

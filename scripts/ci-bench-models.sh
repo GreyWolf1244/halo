@@ -15,3 +15,5 @@ get https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-
 get https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf qwen2.5-0.5b-instruct-q4_k_m.gguf
 get https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf qwen2.5-1.5b-instruct-q4_k_m.gguf
 ls -la . parakeet-tdt-0.6b-v2-int8
+# Since the 2026-12-25 re-upload the encoder's weights live next to it.
+[ -f parakeet-tdt-0.6b-v2-int8/encoder.int8.weights ] && echo "Parakeet: new layout (encoder.int8.weights)" || echo "Parakeet: old layout (weights inside encoder.int8.onnx)"

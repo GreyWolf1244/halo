@@ -1,0 +1,13 @@
+[package]
+name = "halo-dl"
+version = "0.1.0"
+edition = "2021"
+description = "Halo's model downloader: resumable (HTTP Range), stall watchdog, pause at any time, verified (SHA-256), .tar.bz2 unpack with progress"
+license = "MIT"
+
+[dependencies]
+# Same reqwest features as src-tauri so the app builds it once.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
+sha2 = "0.10"
+bzip2 = "0.4"
+tar = "0.4"

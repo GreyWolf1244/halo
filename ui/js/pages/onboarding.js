@@ -175,12 +175,13 @@ export function start(ctx, onFinish) {
       const m = st.models.models.find((x) => x.id === id);
       const pr = st.progress[id];
       const done = m.ready || pr?.phase === 'done';
-      const pct = done ? 100 : pr?.total ? (pr.done / pr.total) * 100 : m.partial ? (m.partial / m.size) * 100 : 0;
-      const sub = done ? 'Ready' : pr?.phase === 'verify' ? 'Checking…' : pr?.phase === 'extract' ? 'Unpacking…' : pr?.phase === 'error' ? (pr.message || 'Failed') : pr?.phase === 'download' ? `${fmtBytes(pr.done)} of ${fmtBytes(pr.total)}` : `${fmtBytes(m.size)} · waiting`;
+      const pct = done ? 100 : pr?.total ? Math.min(100, (pr.done / pr.total) * 100) : m.partial ? (m.partial / m.size) * 100 : 0;
+      // Verify and unpack report real progress too (v0.2.1), so the bar keeps moving after the download.
+      const sub = done ? 'Ready' : pr?.phase === 'verify' ? `Verifying… ${Math.floor(pct)}%` : pr?.phase === 'extract' ? `Unpacking… ${Math.floor(pct)}%` : pr?.phase === 'error' ? (pr.message || 'Failed') : pr?.phase === 'paused' ? 'Paused' : pr?.phase === 'download' ? `${fmtBytes(pr.done)} of ${fmtBytes(pr.total)}` : `${fmtBytes(m.size)} · waiting`;
       return `<div style="margin-top:16px"><div class="row" style="justify-content:space-between"><span style="font-weight:700">${label} <span class="k n">· ${name}</span></span><span class="k ${done ? 'up' : ''}">${esc(sub)}</span></div><div class="prog mt8"><i style="width:${pct.toFixed(1)}%"></i></div></div>`;
-    }).join('') + (rows.some(([id]) => st.progress[id]?.phase === 'error') ? '<div class="row mt16" style="justify-content:center"><button class="btn ghost sm" id="retry">Retry download</button></div>' : '');
+    }).join('') + (rows.some(([id]) => ['error', 'paused'].includes(st.progress[id]?.phase)) ? '<div class="row mt16" style="justify-content:center"><button class="btn ghost sm" id="retry">Retry download</button></div>' : '');
     const retry = $('#retry', host);
-    if (retry) retry.onclick = () => ctx.call('model_download', { ids: rows.map(([id]) => id).filter((id) => !st.models.models.find((m) => m.id === id).ready) });
+    if (retry) retry.onclick = () => { rows.forEach(([id]) => { if (['error', 'paused'].includes(st.progress[id]?.phase)) delete st.progress[id]; }); drawModels(); ctx.call('model_download', { ids: rows.map(([id]) => id).filter((id) => !st.models.models.find((m) => m.id === id).ready && st.progress[id]?.phase !== 'done') }).catch((e) => ctx.toast(String(e))); };
     const sttReady = st.models.models.find((m) => m.id === 'stt').ready || st.progress.stt?.phase === 'done';
     const n = $('#n', root); if (n) n.disabled = !sttReady;
   }

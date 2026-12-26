@@ -10,18 +10,26 @@ function dlBlock(m) {
   const p = progress[m.id];
   if (m.ready) return '';
   if (p && (p.phase === 'download' || p.phase === 'verify' || p.phase === 'extract')) {
-    const pct = p.total ? (p.done / p.total) * 100 : 0;
-    const label = p.phase === 'download' ? `${fmtBytes(p.done)} of ${fmtBytes(p.total)}${p.rate ? ` · ${fmtBytes(p.rate)}/s` : ''}` : p.phase === 'verify' ? 'Checking the download…' : 'Unpacking…';
-    return `<div class="dl"><div class="prog ${p.phase === 'extract' ? 'indet' : ''}"><i style="width:${pct.toFixed(1)}%"></i></div><div class="row k n mt8" style="justify-content:space-between"><span>${label}</span><button class="link" data-cancel>Pause</button></div></div>`;
+    // Every phase reports real progress (v0.2.1): bytes received, bytes checked, archive bytes unpacked.
+    const pct = p.total ? Math.min(100, (p.done / p.total) * 100) : 0;
+    const label = p.phase === 'download' ? `${fmtBytes(p.done)} of ${fmtBytes(p.total)}${p.rate ? ` · ${fmtBytes(p.rate)}/s` : ''}` : `${p.phase === 'verify' ? 'Verifying…' : 'Unpacking…'} ${Math.floor(pct)}%`;
+    return `<div class="dl"><div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div><div class="row k n mt8" style="justify-content:space-between"><span>${label}</span><button class="link" data-cancel>Pause</button></div></div>`;
   }
   if (m.downloading || m.queued) return `<div class="dl"><div class="prog indet"><i></i></div><div class="k n mt8">${m.queued ? 'Queued…' : 'Starting…'}</div></div>`;
-  const resume = m.partial > 0 ? `Resume (${fmtBytes(m.partial)} of ${fmtBytes(m.size)})` : `Download · ${fmtBytes(m.size)}`;
-  return `<div class="dl row">${p?.phase === 'error' ? `<span class="k" style="color:var(--bad)">${esc(p.message || 'Download failed')}</span>` : ''}<button class="btn sm" data-dl="${m.id}">${resume}</button></div>`;
+  const failed = p?.phase === 'error';
+  const resume = failed ? `Retry${m.partial > 0 ? ` (${fmtBytes(m.partial)} of ${fmtBytes(m.size)} kept)` : ''}` : m.partial > 0 ? `Resume (${fmtBytes(m.partial)} of ${fmtBytes(m.size)})` : `Download · ${fmtBytes(m.size)}`;
+  return `<div class="dl row">${failed ? `<span class="k" style="color:var(--bad)">${esc(p.message || 'Download failed')}</span>` : ''}<button class="btn sm" data-dl="${m.id}">${resume}</button></div>`;
 }
 
 export async function render(el, ctx) {
   ctxRef = ctx; elRef = el;
   status = await ctx.call('models_status');
+  // Progress seen while this page was closed can be stale: a model that is no
+  // longer downloading shows its Resume/Retry button, not a frozen bar.
+  for (const m of status.models) {
+    const p = progress[m.id];
+    if (p && ['download', 'verify', 'extract'].includes(p.phase) && (m.ready || (!m.downloading && !m.queued))) delete progress[m.id];
+  }
   const M = (id) => status.models.find((m) => m.id === id);
   const L = status.latency || {};
   const lay = status.layers;
@@ -77,9 +85,9 @@ export async function render(el, ctx) {
 
 let pending = null;
 export function onEvent(name, p) {
+  if (name === 'model-progress') progress[p.id] = p;
   if (!elRef?.isConnected) return;
   if (name === 'model-progress') {
-    progress[p.id] = p;
     if (p.phase === 'done' || p.phase === 'error' || p.phase === 'paused') { render(elRef, ctxRef); return; }
     // Update the bar in place (no re-render flicker).
     const m = status?.models.find((x) => x.id === p.id);

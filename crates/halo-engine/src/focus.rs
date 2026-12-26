@@ -22,30 +22,26 @@ pub struct FocusCfg {
     /// Enrolled voices (centroids). Empty: keep the dominant voice.
     pub profiles: Vec<Vec<f32>>,
     pub sens: Sensitivity,
-    /// Speed tier (weak computers): score every other window of a segment
-    /// (the rest follow their neighbours) and only the middle 1.25 s of each
-    /// scored window, about half the embedding work. Deterministic, so the
-    /// speculative pass and the release still decide alike.
+    /// Speed tier (weak computers): score only the middle 1 s of each window
+    /// (windows are 1.25-2.5 s), about a third less embedding work.
+    /// Deterministic, so the speculative pass and the release still decide
+    /// alike. (Scoring every other window instead halved the work but let
+    /// ~17 % of bystander words through on interleaved takes: rejected.)
     pub lite: bool,
 }
 
-/// Audio embedded per scored window in lite mode.
-pub const LITE_SPAN: usize = 20_000;
+/// Audio embedded per window in lite mode (1 s; windows under 0.6 s are
+/// never judged on their own anyway).
+pub const LITE_SPAN: usize = 16_000;
 
-/// The windows to embed and the audio range for each (lite: every other
-/// window of a segment, middle LITE_SPAN samples). Windows left out are
-/// cached with no embedding, so they follow their neighbours.
+/// The windows to embed and the audio range for each (lite: the middle
+/// LITE_SPAN samples). A window planned as None is cached with no embedding
+/// and follows its neighbours.
 fn plan(lite: bool, wins: &[(usize, usize)]) -> Vec<((usize, usize), Option<(usize, usize)>)> {
     let mut out = Vec::with_capacity(wins.len());
-    let mut idx = 0usize;
-    let mut prev_end = usize::MAX;
     for &w in wins {
-        idx = if w.0 == prev_end { idx + 1 } else { 0 };
-        prev_end = w.1;
         if !lite {
             out.push((w, Some(w)));
-        } else if idx % 2 == 1 {
-            out.push((w, None));
         } else {
             let len = w.1.saturating_sub(w.0);
             let r = if len > LITE_SPAN { let s = w.0 + (len - LITE_SPAN) / 2; (s, s + LITE_SPAN) } else { w };
@@ -213,14 +209,14 @@ mod tests {
     use super::plan;
 
     #[test]
-    fn lite_plan_scores_every_other_window_middle_span() {
+    fn lite_plan_scores_every_window_middle_span() {
         // one 5 s segment (4 windows) then a separate 1 s segment
         let wins = halo_core::focus::windows(&[(0, 80_000), (100_000, 116_000)]);
         let full = plan(false, &wins);
         assert!(full.iter().all(|(w, r)| Some(*w) == *r));
         let lite = plan(true, &wins);
         let scored: Vec<bool> = lite.iter().map(|(_, r)| r.is_some()).collect();
-        assert_eq!(scored, vec![true, false, true, false, true]);
+        assert_eq!(scored, vec![true, true, true, true, true]);
         for (w, r) in &lite {
             if let Some(r) = r {
                 assert!(r.0 >= w.0 && r.1 <= w.1 && r.1 - r.0 <= super::LITE_SPAN);

@@ -1001,7 +1001,7 @@ fn mix_main(a: &Args) {
         let (_, _, base_hits) = align_words(&r, &norm_words(&h.raw));
         let mut row = json!({ "id": t.id, "kind": t.kind, "v0.1.9": h.raw });
         let fx = focus::Focus::new(FocusCfg { spk: e.spk.clone(), profiles: vec![], sens: Sensitivity::Normal, lite: false });
-        // Speed tier (weak computers): half the embedding work, own cache.
+        // Speed tier (weak computers): lite scoring, own cache.
         let fx_lite = focus::Focus::new(FocusCfg { spk: e.spk.clone(), profiles: vec![], sens: Sensitivity::Normal, lite: true });
         for v in VARIANTS {
             let hyp = if v == "v0.1.9" {

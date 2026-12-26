@@ -148,9 +148,15 @@ function simulateDownload(ids) {
     if (!id) { clearInterval(downloadTimer); emit('halo://models-changed'); return; }
     const spec = SPECS.find((s) => s[0] === id);
     const m = db.models[id];
+    // The speech model is a .tar.bz2: after the download it unpacks, with progress (v0.2.1).
+    if (id === 'stt' && m.partial >= spec[2] && (m.unpacked || 0) < spec[2]) {
+      m.unpacked = Math.min(spec[2], (m.unpacked || 0) + spec[2] / 6);
+      emit('halo://model-progress', { id, phase: 'extract', done: m.unpacked, total: spec[2], rate: 0, message: null });
+      return;
+    }
     m.partial = Math.min(spec[2], (m.partial || 0) + spec[2] / 24);
-    emit('halo://model-progress', { id, phase: m.partial >= spec[2] ? 'done' : 'download', done: m.partial, total: spec[2], rate: 38e6, message: null });
-    if (m.partial >= spec[2]) { m.ready = true; m.downloading = false; m.loaded = true; }
+    emit('halo://model-progress', { id, phase: m.partial >= spec[2] && (id !== 'stt' || m.unpacked >= spec[2]) ? 'done' : 'download', done: m.partial, total: spec[2], rate: 38e6, message: null });
+    if (m.partial >= spec[2] && (id !== 'stt' || m.unpacked >= spec[2])) { m.ready = true; m.downloading = false; m.loaded = true; }
   }, 250);
 }
 

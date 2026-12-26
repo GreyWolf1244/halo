@@ -1,22 +1,15 @@
-//! Model downloads: resumable (HTTP Range), verified (pinned SHA-256), stored
-//! in the app data dir. Nothing is bundled in the installer.
+//! Model downloads: resumable (HTTP Range), stall-proof, verified (pinned
+//! SHA-256), stored in the app data dir. Nothing is bundled in the installer.
+//! The download engine is crates/halo-dl (tested against a stalling server);
+//! this file holds the model list and reports progress to the UI.
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Kind {
-    /// A .tar.bz2 whose single top-level folder is extracted into `dest`.
-    TarBz2,
-    /// A single file saved as `dest`.
-    File,
-}
+pub use halo_dl::Kind;
 
 pub struct Spec {
     pub id: &'static str,
@@ -116,8 +109,7 @@ pub fn disk_bytes(dir: &Path, spec: &Spec) -> u64 {
 }
 
 fn part_path(dir: &Path, spec: &Spec) -> PathBuf {
-    let name = spec.url.rsplit('/').next().unwrap_or(spec.dest);
-    dir.join(format!("{name}.part"))
+    halo_dl::part_path(&dest_path(dir, spec), spec.url)
 }
 
 pub fn partial_bytes(dir: &Path, spec: &Spec) -> u64 {
@@ -126,9 +118,9 @@ pub fn partial_bytes(dir: &Path, spec: &Spec) -> u64 {
 
 pub fn delete(dir: &Path, spec: &Spec) {
     let p = dest_path(dir, spec);
-    let _ = fs::remove_file(&p);
-    let _ = fs::remove_dir_all(&p);
-    let _ = fs::remove_file(part_path(dir, spec));
+    let _ = halo_dl::remove_file_retry(&p);
+    let _ = halo_dl::remove_dir_retry(&halo_dl::extracting_path(&p));
+    let _ = halo_dl::remove_file_retry(&part_path(dir, spec));
 }
 
 #[derive(Clone, Serialize)]
@@ -136,9 +128,10 @@ pub struct Progress {
     pub id: &'static str,
     /// "download" | "verify" | "extract" | "done" | "error" | "paused"
     pub phase: &'static str,
+    /// Bytes downloaded / hashed / unpacked (compressed bytes read) so far.
     pub done: u64,
     pub total: u64,
-    /// Bytes per second over the last update.
+    /// Bytes per second over the last update (download only).
     pub rate: f64,
     pub message: Option<String>,
 }
@@ -147,183 +140,32 @@ fn emit(app: &AppHandle, p: Progress) {
     let _ = app.emit("halo://model-progress", p);
 }
 
-pub fn client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .user_agent("Halo/0.1 (model downloader)")
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(None)
-        .build()
-        .map_err(|e| e.to_string())
+fn job<'a>(dest: &'a Path, spec: &'static Spec) -> halo_dl::Job<'a> {
+    halo_dl::Job { url: spec.url, sha256: spec.sha256, size: spec.size, kind: spec.kind, dest, need: &STT_FILES }
 }
 
-/// Download one model if it's missing.
+/// Download one model if it's missing. Always ends with a "done", "paused"
+/// or "error" event, so the UI never waits forever.
 pub fn fetch(app: &AppHandle, dir: &Path, spec: &'static Spec, cancel: &AtomicBool) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("Couldn't create the models folder: {e}"))?;
-    if is_ready(dir, spec) {
-        emit(app, Progress { id: spec.id, phase: "done", done: spec.size, total: spec.size, rate: 0.0, message: None });
-        return Ok(());
-    }
-    let client = client()?;
-    match fetch_one(app, &client, dir, spec, cancel) {
+    let dest = dest_path(dir, spec);
+    let opts = halo_dl::Opts { user_agent: format!("Halo/{} (model downloader)", env!("CARGO_PKG_VERSION")), ..Default::default() };
+    let r = halo_dl::fetch(&job(&dest, spec), cancel, &opts, &mut |t| {
+        emit(app, Progress { id: spec.id, phase: t.phase.as_str(), done: t.done, total: t.total, rate: t.rate, message: None });
+    });
+    match r {
         Ok(()) => {
             emit(app, Progress { id: spec.id, phase: "done", done: spec.size, total: spec.size, rate: 0.0, message: None });
             Ok(())
         }
         Err(e) => {
             let done = partial_bytes(dir, spec);
-            if cancel.load(Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) || e == halo_dl::PAUSED {
                 emit(app, Progress { id: spec.id, phase: "paused", done, total: spec.size, rate: 0.0, message: None });
             } else {
+                eprintln!("[halo] model {} download failed: {e}", spec.id);
                 emit(app, Progress { id: spec.id, phase: "error", done, total: spec.size, rate: 0.0, message: Some(e.clone()) });
             }
             Err(e)
         }
     }
-}
-
-fn fetch_one(app: &AppHandle, client: &reqwest::blocking::Client, dir: &Path, spec: &'static Spec, cancel: &AtomicBool) -> Result<(), String> {
-    let part = part_path(dir, spec);
-    let mut have = partial_bytes(dir, spec);
-    if have > spec.size {
-        let _ = fs::remove_file(&part);
-        have = 0;
-    }
-    let mut attempts = 0;
-    while have < spec.size {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Paused".into());
-        }
-        if let Err(e) = download_range(app, client, spec, &part, have, cancel) {
-            if cancel.load(Ordering::SeqCst) {
-                return Err("Paused".into());
-            }
-            attempts += 1;
-            if attempts >= 5 {
-                return Err(format!("Download failed: {e}"));
-            }
-            std::thread::sleep(Duration::from_secs(2 * attempts));
-        }
-        have = partial_bytes(dir, spec);
-    }
-
-    emit(app, Progress { id: spec.id, phase: "verify", done: 0, total: spec.size, rate: 0.0, message: None });
-    let digest = sha256_file(&part, |done| {
-        emit(app, Progress { id: spec.id, phase: "verify", done, total: spec.size, rate: 0.0, message: None });
-    })
-    .map_err(|e| format!("Couldn't read the download: {e}"))?;
-    if !digest.eq_ignore_ascii_case(spec.sha256) {
-        let _ = fs::remove_file(&part);
-        return Err("The download was corrupted, so it was discarded. Try again.".into());
-    }
-
-    let dest = dest_path(dir, spec);
-    match spec.kind {
-        Kind::File => {
-            let _ = fs::remove_file(&dest);
-            fs::rename(&part, &dest).map_err(|e| e.to_string())?;
-        }
-        Kind::TarBz2 => {
-            emit(app, Progress { id: spec.id, phase: "extract", done: 0, total: spec.size, rate: 0.0, message: None });
-            let tmp = dir.join(format!("{}.extracting", spec.dest));
-            let _ = fs::remove_dir_all(&tmp);
-            extract_tar_bz2(&part, &tmp).map_err(|e| format!("Couldn't unpack the model: {e}"))?;
-            let _ = fs::remove_dir_all(&dest);
-            fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
-            let _ = fs::remove_file(&part);
-        }
-    }
-    if !is_ready(dir, spec) {
-        return Err("The model files are incomplete after unpacking.".into());
-    }
-    Ok(())
-}
-
-fn download_range(app: &AppHandle, client: &reqwest::blocking::Client, spec: &'static Spec, part: &Path, have: u64, cancel: &AtomicBool) -> Result<(), String> {
-    let mut req = client.get(spec.url);
-    if have > 0 {
-        req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
-    }
-    let mut resp = req.send().map_err(|e| e.to_string())?;
-    let status = resp.status();
-    let mut file = if have > 0 && status.as_u16() == 206 {
-        OpenOptions::new().append(true).open(part).map_err(|e| e.to_string())?
-    } else if status.is_success() {
-        File::create(part).map_err(|e| e.to_string())?
-    } else if status.as_u16() == 416 {
-        return Ok(());
-    } else {
-        return Err(format!("Server answered {status}"));
-    };
-    let mut done = if status.as_u16() == 206 { have } else { 0 };
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut last = Instant::now();
-    let mut last_done = done;
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            file.flush().ok();
-            return Err("Paused".into());
-        }
-        let n = resp.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        done += n as u64;
-        let el = last.elapsed();
-        if el >= Duration::from_millis(250) {
-            let rate = (done - last_done) as f64 / el.as_secs_f64();
-            last = Instant::now();
-            last_done = done;
-            emit(app, Progress { id: spec.id, phase: "download", done, total: spec.size, rate, message: None });
-        }
-    }
-    file.flush().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn sha256_file(path: &Path, mut on_progress: impl FnMut(u64)) -> std::io::Result<String> {
-    let mut f = File::open(path)?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut done = 0u64;
-    let mut last = Instant::now();
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-        done += n as u64;
-        if last.elapsed() >= Duration::from_millis(200) {
-            last = Instant::now();
-            on_progress(done);
-        }
-    }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn extract_tar_bz2(archive: &Path, out: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(out)?;
-    let f = File::open(archive)?;
-    let mut ar = tar::Archive::new(bzip2::read::BzDecoder::new(std::io::BufReader::new(f)));
-    for entry in ar.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        let mut comps = path.components();
-        comps.next();
-        let rel: PathBuf = comps.collect();
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let rel_s = rel.to_string_lossy();
-        if rel_s.starts_with("test_wavs") || rel_s.ends_with(".md") {
-            continue;
-        }
-        if rel.components().count() != 1 || !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let mut w = File::create(out.join(&rel))?;
-        std::io::copy(&mut entry, &mut w)?;
-    }
-    Ok(())
 }

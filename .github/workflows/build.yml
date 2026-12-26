@@ -26,6 +26,8 @@ jobs:
         run: cargo test --manifest-path crates/halo-core/Cargo.toml
       - name: Model downloads (halo-dl) - a local server that stalls mid-file, at the last bytes and before answering; pause during a stuck read; resume; extract progress
         run: cargo test --manifest-path crates/halo-dl/Cargo.toml
+      - name: Model downloads - the real speech model archive (482 MB) downloads, passes its pinned SHA-256 in the one-pass unpack, and unpacks with progress
+        run: cargo test --release --manifest-path crates/halo-dl/Cargo.toml -- --ignored --nocapture real_
       - name: UI logic tests
         run: node scripts/test-ui.mjs
       - name: Uplink (in-app updates) - updater config, manifest build/verify and signature checks

@@ -339,3 +339,28 @@ fn single_file_models_verify_with_progress() {
     assert!(v.iter().any(|&d| d > 0) && *v.last().unwrap() == n, "{v:?}");
     assert!(!part_path(&dest, &srv.url).exists());
 }
+
+/// The real speech model (same URL and pin as src-tauri/src/models.rs): the
+/// one-pass hash + unpack must accept the published archive. CI runs it with
+/// `-- --ignored` in release mode and prints how long each phase took.
+#[test]
+#[ignore]
+fn real_parakeet_archive_downloads_verifies_and_unpacks() {
+    let dir = tmpdir("real");
+    let dest = dir.join("parakeet-tdt-0.6b-v2-int8");
+    let url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2";
+    let size = 482_440_461;
+    let t0 = Instant::now();
+    let (r, ticks, took) = run(url.into(), "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714".into(), size, Kind::TarBz2, dest.clone(), Arc::new(AtomicBool::new(false)), Opts::default(), Duration::from_secs(1500));
+    r.expect("real archive");
+    let first = |p: Phase| ticks.iter().position(|t| t.phase == p);
+    let ex: Vec<u64> = ticks.iter().filter(|t| t.phase == Phase::Extract).map(|t| t.done).collect();
+    println!("real parakeet: total {took:?} ({:?} since start), {} download ticks, {} extract ticks, extract started at tick {:?}", t0.elapsed(), ticks.iter().filter(|t| t.phase == Phase::Download).count(), ex.len(), first(Phase::Extract));
+    assert!(ex.iter().filter(|&&d| d > 0).count() >= 3 && ex.windows(2).all(|w| w[1] >= w[0]) && *ex.last().unwrap() == size);
+    for f in NEED {
+        let l = std::fs::metadata(dest.join(f)).unwrap().len();
+        println!("  {f}: {l} bytes");
+        assert!(l > 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -30,7 +30,9 @@
 //!   halo-bench cold --mode legacy|new --models DIR --llm FILE --bench DIR --out FILE   (fresh process: first press after launch)
 
 use halo_core::text::{self, Style};
-use halo_engine::{audio, core, hw, llm, speaker, stt, tachys, vad};
+use halo_core::focus::Sensitivity;
+use halo_engine::focus::{FocusCfg, Pending};
+use halo_engine::{audio, core, focus, hw, llm, speaker, stt, tachys, vad};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -60,14 +62,23 @@ struct Args {
     mode: String,
     baseline: Option<PathBuf>,
     forced: usize,
+    /// Engine the A/B compares against: "v017" (v0.1.8 as released) or "v019".
+    legacy: String,
+    mix: bool,
+    mix_dir: PathBuf,
+    realtime: usize,
 }
 
 fn args() -> Args {
-    let mut a = Args { models: "models".into(), llm: PathBuf::new(), llm_alt: None, bench: "bench".into(), out: "bench-out.json".into(), label: "run".into(), takes: 12, idle_secs: 30, cold: false, mode: "new".into(), baseline: None, forced: 6 };
+    let mut a = Args { models: "models".into(), llm: PathBuf::new(), llm_alt: None, bench: "bench".into(), out: "bench-out.json".into(), label: "run".into(), takes: 12, idle_secs: 30, cold: false, mode: "new".into(), baseline: None, forced: 6, legacy: "v017".into(), mix: false, mix_dir: "bench/mix".into(), realtime: 8 };
     let v: Vec<String> = std::env::args().collect();
     let mut i = 1;
     if v.get(1).map(|x| x == "cold").unwrap_or(false) {
         a.cold = true;
+        i = 2;
+    }
+    if v.get(1).map(|x| x == "mix").unwrap_or(false) {
+        a.mix = true;
         i = 2;
     }
     while i < v.len() {
@@ -84,6 +95,9 @@ fn args() -> Args {
             "--mode" => a.mode = next,
             "--baseline" => a.baseline = Some(next.into()),
             "--forced" => a.forced = next.parse().unwrap_or(6),
+            "--legacy" => a.legacy = next,
+            "--mix" => a.mix_dir = next.into(),
+            "--realtime" => a.realtime = next.parse().unwrap_or(8),
             other => panic!("unknown argument {other}"),
         }
         i += 2;
@@ -226,6 +240,11 @@ enum PathKind {
     /// v0.1.9: hardware tier -> Speed / Balanced / Quality, 0.1 s pads, LLM on
     /// all logical CPUs, draft 4 for big models, tight cap, 1 s budget in
     /// Balanced, no speaker ID at release on 2-core machines, lighter preview.
+    V019,
+    /// v0.2.0: v0.1.9 + Focus on my voice (windows embedded during the hold,
+    /// other voices masked out; the whole-take speaker embedding is replaced
+    /// by the window embeddings). With no enrolled profile here it keeps the
+    /// dominant voice.
     New,
 }
 
@@ -237,6 +256,7 @@ struct Eng {
     mode: hw::Mode,
     spk_release: bool,
     partials: (f32, u64),
+    focus: Option<FocusCfg>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -249,6 +269,10 @@ struct Stages {
     llm_ran: bool,
     /// Balanced: the LLM was skipped or cut off by the budget, rule text used.
     llm_fallback: bool,
+    /// Focus on my voice: time the release waited for the last window
+    /// embeddings after the speech model was done (0 when they were ready).
+    focus: f64,
+    focus_at_release: bool,
 }
 
 struct TakeOut {
@@ -265,15 +289,19 @@ struct NewTake {
 fn make_eng(a: &Args, path: PathKind) -> Eng {
     let parakeet = a.models.join("parakeet-tdt-0.6b-v2-int8");
     let spk_path = a.models.join("3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx");
-    let mut e = Eng { stt: Arc::new(stt::Stt::new(&parakeet)), spk: Arc::new(speaker::SpeakerId::new(&spk_path)), llm: Arc::new(llm::Llm::new(a.llm.clone())), path, mode: hw::Mode::Quality, spk_release: true, partials: (12.0, 650) };
+    let mut e = Eng { stt: Arc::new(stt::Stt::new(&parakeet)), spk: Arc::new(speaker::SpeakerId::new(&spk_path)), llm: Arc::new(llm::Llm::new(a.llm.clone())), path, mode: hw::Mode::Quality, spk_release: true, partials: (12.0, 650), focus: None };
     match path {
         PathKind::V017 => {
             e.stt.set_pad(stt::PAD_V017);
             e.llm.set_opts(llm::Opts::v017());
         }
-        PathKind::New => {
+        PathKind::V019 => {
             let h = hw::detect();
             e.spk_release = !h.low_core();
+        }
+        PathKind::New => {
+            e.spk_release = false;
+            e.focus = Some(FocusCfg { spk: e.spk.clone(), profiles: vec![], sens: Sensitivity::Normal });
         }
     }
     e
@@ -303,23 +331,27 @@ fn warm(e: &Eng) -> std::thread::JoinHandle<(Value, Option<hw::Tier>)> {
         let (sa, rtf) = a.join().unwrap();
         let (sb, sc) = (b.join().unwrap(), c.join().unwrap());
         let calib = llm.calib();
-        let tier = if path == PathKind::New { Some(hw::detect().tier(rtf, calib.map(|c| c.prompt_ms_per_token))) } else { None };
+        let tier = if path != PathKind::V017 { Some(hw::detect().tier(rtf, calib.map(|c| c.prompt_ms_per_token))) } else { None };
         (json!({ "stt_ready_ms": round1(sa), "speaker_ready_ms": round1(sb), "llm_ready_ms": round1(sc), "stt_rtf": rtf.map(|r| (r * 1000.0).round() / 1000.0), "llm_calib": calib, "tier": tier }), tier)
     })
 }
 
 /// The release path after the canonical input is built.
-fn core_text(e: &Eng, samples: &[f32], heard: Option<core::Heard>, st: &mut Stages) -> String {
+fn core_text(e: &Eng, samples: &[f32], heard: Option<core::Heard>, pending: Pending, st: &mut Stages) -> String {
     let h = match heard {
         Some(h) => h,
         None => core::hear(&e.stt, if e.spk_release { Some(&e.spk) } else { None }, samples, true).unwrap_or_default(),
     };
     st.stt = h.stt_ms;
     st.speaker = h.speaker_ms;
-    if h.raw.trim().is_empty() {
+    st.focus_at_release = matches!(pending, Pending::Running(..));
+    let (gate, waited) = pending.wait();
+    st.focus = waited;
+    let raw = gate.map(|g| g.apply(&h)).unwrap_or_else(|| h.raw.clone());
+    if raw.trim().is_empty() {
         return String::new();
     }
-    let cmd = text::apply_voice_commands(&h.raw, &[]);
+    let cmd = text::apply_voice_commands(&raw, &[]);
     let (mut working, _) = text::correct_vocabulary(&cmd.text, &[], &HashMap::new());
     let style = Style::Casual;
     let t = Instant::now();
@@ -352,12 +384,13 @@ fn core_text(e: &Eng, samples: &[f32], heard: Option<core::Heard>, st: &mut Stag
 /// of the release, and the release's own budget decides what it waits for.
 fn spec_runner(e: &Eng) -> tachys::Runner<core::Heard> {
     let (stt, spk, llm, mode, spk_release) = (e.stt.clone(), e.spk.clone(), e.llm.clone(), e.mode, e.spk_release);
-    Arc::new(move |input: &[f32], cancel: &AtomicBool| {
+    Arc::new(move |input: &[f32], gate: Option<&focus::Gate>, cancel: &AtomicBool| {
         let h = core::hear(&stt, if spk_release { Some(&spk) } else { None }, input, true).ok()?;
-        if cancel.load(Ordering::SeqCst) || h.raw.trim().is_empty() {
+        let raw = gate.map(|g| g.apply(&h)).unwrap_or_else(|| h.raw.clone());
+        if cancel.load(Ordering::SeqCst) || raw.trim().is_empty() {
             return Some(h);
         }
-        let cmd = text::apply_voice_commands(&h.raw, &[]);
+        let cmd = text::apply_voice_commands(&raw, &[]);
         let (working, _) = text::correct_vocabulary(&cmd.text, &[], &HashMap::new());
         if mode.llm() && wants_llm(&working) {
             let req = llm::Request { text: &working, style: Style::Casual, app: "Notepad", vocab: &[], fixes: &[] };
@@ -387,7 +420,7 @@ fn take(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate: bo
             llm.rewarm();
         });
     }
-    let tach = tachys::Tachys::new(live.clone(), Some(vadm), spec_runner(e), speculate);
+    let tach = tachys::Tachys::new(live.clone(), Some(vadm), spec_runner(e), speculate, e.focus.clone());
     tach.watch();
     let stop = Arc::new(AtomicBool::new(false));
     {
@@ -411,9 +444,9 @@ fn take(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate: bo
     let release = Instant::now();
     stop.store(true, Ordering::SeqCst);
     let samples = std::mem::take(&mut *live.buf.lock().unwrap());
-    let (input, heard, outcome) = tach.finish(&samples);
+    let (input, pending, heard, outcome) = tach.finish(&samples);
     let mut st = Stages { vad: outcome.vad_ms, ..Default::default() };
-    let text = core_text(e, &input, heard, &mut st);
+    let text = core_text(e, &input, heard, pending, &mut st);
     NewTake { out: TakeOut { release_ms: ms(release), text, stages: st }, outcome }
 }
 
@@ -422,6 +455,7 @@ fn stage_summary(v: &[Stages]) -> Value {
     json!({
         "vad": summary(&col(|s| s.vad)), "stt": summary(&col(|s| s.stt)), "speaker": summary(&col(|s| s.speaker)),
         "llm": summary(&col(|s| s.llm)), "punct": summary(&col(|s| s.punct)), "llm_ran": v.iter().filter(|s| s.llm_ran).count(),
+        "focus_wait": summary(&col(|s| s.focus)), "focus_at_release": v.iter().filter(|s| s.focus_at_release).count(),
         "llm_fallback": v.iter().filter(|s| s.llm_fallback).count(), "n": v.len()
     })
 }
@@ -429,6 +463,8 @@ fn stage_summary(v: &[Stages]) -> Value {
 fn path_of(m: &str) -> PathKind {
     if m == "legacy" || m == "v017" {
         PathKind::V017
+    } else if m == "v019" {
+        PathKind::V019
     } else {
         PathKind::New
     }
@@ -447,7 +483,7 @@ fn cold_main(a: &Args) {
     // A fresh process: first press right after launch, models loading while the user talks.
     let clips = load_clips(&a.bench);
     let mut e = make_eng(a, path_of(&a.mode));
-    if e.path == PathKind::New {
+    if e.path != PathKind::V017 {
         e.mode = resolve_mode(None); // tier timings aren't in yet on a first press
         e.partials = hw::partials(hw::detect().static_tier());
     }
@@ -479,21 +515,28 @@ fn main() {
     if a.cold {
         return cold_main(&a);
     }
+    if a.mix {
+        return mix_main(&a);
+    }
     let clips = load_clips(&a.bench);
     let cleanup_set = load_cleanup(&a.bench);
     let vadm = vad_model();
     let h = hw::detect();
     eprintln!("[bench] {} clips, {} cleanup texts, hw {:?}, llm {}", clips.len(), cleanup_set.len(), h, a.llm.display());
-    let old = make_eng(&a, PathKind::V017);
+    let mut old = make_eng(&a, path_of(&a.legacy));
     let mut new = make_eng(&a, PathKind::New);
     let (old_load, _) = warm(&old).join().unwrap();
     let (new_load, tier) = warm(&new).join().unwrap();
     new.mode = resolve_mode(tier);
     let tier = tier.unwrap_or_else(|| h.static_tier());
     new.partials = hw::partials(tier);
+    if old.path == PathKind::V019 {
+        old.mode = new.mode;
+        old.partials = new.partials;
+    }
     eprintln!("[bench] v0.1.8: stt threads {}, llm {:?} | v0.1.9: stt threads {}, llm {:?}, tier {:?}, mode {:?}, speaker at release {}, load {}", old.stt.threads(), old.llm.opts(), new.stt.threads(), new.llm.opts(), tier, new.mode, new.spk_release, new_load);
     let mut out = json!({
-        "label": a.label, "os": std::env::consts::OS, "hw": h, "tier": tier, "mode": new.mode, "speaker_at_release": new.spk_release,
+        "label": a.label, "legacy_path": format!("{:?}", old.path), "new_path": "v0.2.0 (focus on, no profile: dominant voice)", "os": std::env::consts::OS, "hw": h, "tier": tier, "mode": new.mode, "speaker_at_release": new.spk_release,
         "llm": a.llm.file_name().map(|f| f.to_string_lossy().to_string()),
         "warm": { "legacy": old_load, "new": new_load },
         "threads": { "legacy": { "stt": old.stt.threads(), "llm": old.llm.opts().threads }, "new": { "stt": new.stt.threads(), "llm": new.llm.opts().threads } }
@@ -516,7 +559,14 @@ fn main() {
             tr.push(&c.audio);
             let input = vad::canonical_input(&c.audio, 16_000, tr.cut_native().filter(|x| *x < c.audio.len()));
             st.vad = ms(tv);
-            let hyp = core_text(e, &input, None, &mut st);
+            let pending = match &e.focus {
+                Some(cfg) => {
+                    tr.flush();
+                    Pending::Ready(focus::Focus::new(cfg.clone()).gate(tr.audio16(), tr.segments()))
+                }
+                None => Pending::Off,
+            };
+            let hyp = core_text(e, &input, None, pending, &mut st);
             let total = ms(t);
             let (er, n) = word_errors(&c.refr, &hyp);
             let r = res.entry(m).or_default();
@@ -791,4 +841,239 @@ fn llm_main() {
         }
     }
     std::process::exit(0);
+}
+
+// ------------------------------------------------------------------ mixtures (v0.2.0 focus)
+
+/// One mixture take from bench/mix/takes.tsv.
+struct MixTake {
+    id: String,
+    kind: String,
+    target: String,
+    audio: Vec<f32>,
+    refr: String,
+    other: String,
+}
+
+fn rms64(a: &[f32]) -> f64 {
+    (a.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>() / a.len().max(1) as f64).sqrt() + 1e-9
+}
+
+/// Rebuild a take from its recipe (same as work/proto/spk_eval.py build()):
+/// parts: [clip, gap_s, gain_db (, start_s, end_s)], every part scaled so its
+/// whole clip has the first clip's RMS times its gain; overlap: [target,
+/// other, start_fraction, SIR dB].
+fn build_mix(dir: &Path, rec: &Value) -> Vec<f32> {
+    let ld = |id: &str| read_flac(&dir.join("clips").join(format!("{id}.flac")));
+    if let Some(parts) = rec["parts"].as_array() {
+        let mut out = vec![];
+        let mut ref_rms = None;
+        for p in parts {
+            let a = ld(p[0].as_str().unwrap());
+            let r = rms64(&a);
+            let base = *ref_rms.get_or_insert(r);
+            let g = (base / r) * 10f64.powf(p[2].as_f64().unwrap() / 20.0);
+            let a = if p.as_array().unwrap().len() > 3 { a[(p[3].as_f64().unwrap() * 16_000.0) as usize..((p[4].as_f64().unwrap() * 16_000.0) as usize).min(a.len())].to_vec() } else { a };
+            out.extend(std::iter::repeat(0.0f32).take((p[1].as_f64().unwrap() * 16_000.0) as usize));
+            out.extend(a.iter().map(|x| (*x as f64 * g) as f32));
+        }
+        return out;
+    }
+    let o = &rec["overlap"];
+    let a = ld(o[0].as_str().unwrap());
+    let b = ld(o[1].as_str().unwrap());
+    let g = (rms64(&a) / rms64(&b)) * 10f64.powf(-o[3].as_f64().unwrap() / 20.0);
+    let st = (a.len() as f64 * o[2].as_f64().unwrap()) as usize;
+    let n = a.len().max(st + b.len());
+    let mut x = vec![0.0f32; n];
+    for (i, v) in a.iter().enumerate() {
+        x[i] += v;
+    }
+    for (i, v) in b.iter().enumerate() {
+        x[st + i] += (*v as f64 * g) as f32;
+    }
+    x
+}
+
+fn load_mix(dir: &Path) -> (Vec<(String, Vec<String>)>, Vec<MixTake>) {
+    let enroll = std::fs::read_to_string(dir.join("enroll.tsv")).expect("enroll.tsv").lines().filter(|l| l.contains('\t')).map(|l| {
+        let (s, ids) = l.split_once('\t').unwrap();
+        (s.to_string(), ids.split(',').map(|x| x.to_string()).collect())
+    }).collect();
+    let takes = std::fs::read_to_string(dir.join("takes.tsv")).expect("takes.tsv").lines().filter(|l| !l.trim().is_empty()).map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        let rec: Value = serde_json::from_str(f[2]).unwrap();
+        let first = rec["overlap"][0].as_str().or(rec["parts"][0][0].as_str()).unwrap_or("");
+        // The target speaker: the overlap's first clip, else the take id's speaker.
+        let target = if rec.get("overlap").is_some() { first.split('-').next().unwrap().to_string() } else { f[0].split('-').nth(1).unwrap().to_string() };
+        MixTake { id: f[0].into(), kind: f[1].into(), target, audio: build_mix(dir, &rec), refr: f[3].into(), other: f.get(4).unwrap_or(&"").to_string() }
+    }).collect();
+    (enroll, takes)
+}
+
+/// Word alignment: (errors, hypothesis words that are not correct matches,
+/// indices of reference words matched correctly).
+fn align_words(r: &[String], h: &[String]) -> (usize, Vec<String>, std::collections::HashSet<usize>) {
+    let (n, m) = (r.len(), h.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=m {
+        d[0][j] = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + usize::from(r[i - 1] != h[j - 1]));
+        }
+    }
+    let (mut i, mut j) = (n, m);
+    let mut extra = vec![];
+    let mut hits = std::collections::HashSet::new();
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && d[i][j] == d[i - 1][j - 1] + usize::from(r[i - 1] != h[j - 1]) {
+            if r[i - 1] != h[j - 1] {
+                extra.push(h[j - 1].clone());
+            } else {
+                hits.insert(i - 1);
+            }
+            i -= 1;
+            j -= 1;
+        } else if j > 0 && d[i][j] == d[i][j - 1] + 1 {
+            extra.push(h[j - 1].clone());
+            j -= 1;
+        } else {
+            i -= 1;
+        }
+    }
+    (d[n][m], extra, hits)
+}
+
+/// Words of the other speaker that made it into the text (inserted or
+/// substituted words found in the other speaker's transcript).
+fn leaked(extra: &[String], other: &str) -> usize {
+    let mut bag: HashMap<String, usize> = HashMap::new();
+    for w in norm_words(other) {
+        *bag.entry(w).or_default() += 1;
+    }
+    extra.iter().filter(|w| match bag.get_mut(*w) {
+        Some(c) if *c > 0 => {
+            *c -= 1;
+            true
+        }
+        _ => false,
+    }).count()
+}
+
+/// halo-bench mix: words leaked from another speaker, target WER and
+/// false drops, v0.1.9 (no focus) vs v0.2.0 (focus, each sensitivity, and no
+/// profile), on LibriSpeech mixtures (bench/mix, built by work/proto/spk_data.py).
+/// Then a few takes in real time through Tachys (focus on, enrolled profile):
+/// on vs off must give identical text.
+fn mix_main(a: &Args) {
+    let (enroll, takes) = load_mix(&a.mix_dir);
+    let vadm = vad_model();
+    let mut e = make_eng(a, PathKind::New);
+    e.mode = hw::Mode::Speed; // rule-based cleanup: this run is about the speech model + focus
+    let (_load, _) = warm(&e).join().unwrap();
+    let mut profiles: HashMap<String, Vec<f32>> = HashMap::new();
+    for (s, ids) in &enroll {
+        let embs: Vec<Vec<f32>> = ids.iter().filter_map(|id| e.spk.embed(&read_flac(&a.mix_dir.join("clips").join(format!("{id}.flac")))).ok().flatten()).collect();
+        profiles.insert(s.clone(), halo_core::voice::centroid(&embs).expect("enrollment"));
+    }
+    eprintln!("[mix] {} takes, {} enrolled voices", takes.len(), profiles.len());
+    const VARIANTS: [&str; 5] = ["v0.1.9", "relaxed", "normal", "strict", "no_profile"];
+    // per (kind, variant): errors, ref words, leaked, other words, false drops, v0.1.9 hits
+    let mut agg: std::collections::BTreeMap<(String, &str), [usize; 6]> = Default::default();
+    let mut per = vec![];
+    let mut gate_ms = vec![];
+    let mut stt_ms = vec![];
+    for t in &takes {
+        let mut tr = vad::VadTracker::new(&vadm, 16_000).unwrap();
+        tr.push(&t.audio);
+        let input = vad::canonical_input(&t.audio, 16_000, tr.cut_native().filter(|x| *x < t.audio.len()));
+        tr.flush();
+        let ts = Instant::now();
+        let h = core::hear(&e.stt, None, &input, true).unwrap_or_default();
+        stt_ms.push(ms(ts));
+        let r = norm_words(&t.refr);
+        let (_, _, base_hits) = align_words(&r, &norm_words(&h.raw));
+        let mut row = json!({ "id": t.id, "kind": t.kind, "v0.1.9": h.raw });
+        let fx = focus::Focus::new(FocusCfg { spk: e.spk.clone(), profiles: vec![], sens: Sensitivity::Normal });
+        for v in VARIANTS {
+            let hyp = if v == "v0.1.9" {
+                h.raw.clone()
+            } else {
+                let profs = if v == "no_profile" { vec![] } else { vec![profiles[&t.target].clone()] };
+                let tg = Instant::now();
+                let g = fx.gate_with(tr.audio16(), tr.segments(), &profs, Sensitivity::parse(if v == "no_profile" { "normal" } else { v }));
+                if v == "normal" {
+                    gate_ms.push(ms(tg));
+                    row["windows"] = json!(g.windows.len());
+                    row["dropped_s"] = json!((g.decision.dropped_secs * 100.0).round() / 100.0);
+                    row["mode"] = json!(g.decision.mode);
+                }
+                let out = g.apply(&h);
+                row[v] = json!(out);
+                out
+            };
+            let (er, extra, hits) = align_words(&r, &norm_words(&hyp));
+            let lk = if t.other.is_empty() { 0 } else { leaked(&extra, &t.other) };
+            let fd = base_hits.difference(&hits).count();
+            let k = agg.entry((t.kind.clone(), v)).or_default();
+            for (i, x) in [er, r.len(), lk, norm_words(&t.other).len(), fd, base_hits.len()].into_iter().enumerate() {
+                k[i] += x;
+            }
+        }
+        per.push(row);
+    }
+    let mut table = serde_json::Map::new();
+    let mut totals: HashMap<&str, [usize; 6]> = HashMap::new();
+    for ((kind, v), x) in &agg {
+        let tot = totals.entry(*v).or_default();
+        for i in 0..6 {
+            tot[i] += x[i];
+        }
+        let o = table.entry(kind.clone()).or_insert_with(|| json!({}));
+        o[*v] = json!({ "target_wer_percent": round2(100.0 * x[0] as f64 / x[1].max(1) as f64), "leaked_words": x[2], "other_words": x[3], "leak_percent": round2(100.0 * x[2] as f64 / x[3].max(1) as f64), "false_drops": x[4], "false_drop_percent": round2(100.0 * x[4] as f64 / x[5].max(1) as f64), "ref_words": x[1] });
+        eprintln!("[mix] {kind:18} {v:10} WER {:6.2}%  leak {:3}/{:4} ({:5.1}%)  false drops {:3}/{:4}", 100.0 * x[0] as f64 / x[1].max(1) as f64, x[2], x[3], 100.0 * x[2] as f64 / x[3].max(1) as f64, x[4], x[5]);
+    }
+    let mut fail: Vec<String> = vec![];
+    // Guard: clean single-speaker takes (enrolled voice) no more than 0.5 points worse.
+    let clean = |v: &'static str| agg.get(&("clean".to_string(), v)).map(|x| 100.0 * x[0] as f64 / x[1].max(1) as f64).unwrap_or(0.0);
+    if clean("normal") > clean("v0.1.9") + 0.5 {
+        fail.push(format!("clean mixture takes: focus WER {:.2}% > v0.1.9 {:.2}% + 0.5", clean("normal"), clean("v0.1.9")));
+    }
+    // Real time through Tachys: focus on with the enrolled profile, on vs off identical.
+    let mut mism = vec![];
+    let mut rt = vec![];
+    let pick: Vec<&MixTake> = takes.iter().filter(|t| t.kind == "interleaved" || t.kind == "short-after-other").take(a.realtime).collect();
+    for (i, t) in pick.iter().enumerate() {
+        e.focus = Some(FocusCfg { spk: e.spk.clone(), profiles: vec![profiles[&t.target].clone()], sens: Sensitivity::Normal });
+        for quiet in [1.0f32, 0.0] {
+            let on = take(&e, &vadm, &t.audio, quiet, 900 + i as u64, true, false);
+            let off = take(&e, &vadm, &t.audio, quiet, 900 + i as u64, false, false);
+            eprintln!("[mix] realtime {} quiet {quiet}: on {:.0} ms (hit {}, focus wait {:.0} ms) off {:.0} ms | {}", t.id, on.out.release_ms, on.outcome.hit, on.out.stages.focus, off.out.release_ms, on.out.text);
+            if on.out.text != off.out.text {
+                mism.push(json!({ "id": t.id, "quiet": quiet, "on": on.out.text, "off": off.out.text }));
+            }
+            rt.push(json!({ "id": t.id, "quiet": quiet, "on_ms": round1(on.out.release_ms), "hit": on.outcome.hit, "focus_wait_ms": round1(on.out.stages.focus), "focus_hold_ms": round1(on.outcome.focus_hold_ms), "text": on.out.text }));
+        }
+    }
+    if !mism.is_empty() {
+        fail.push(format!("focus: Tachys on vs off gave different text in {} takes", mism.len()));
+    }
+    let tot: serde_json::Map<String, Value> = totals.iter().map(|(v, x)| (v.to_string(), json!({ "target_wer_percent": round2(100.0 * x[0] as f64 / x[1].max(1) as f64), "leak_percent": round2(100.0 * x[2] as f64 / x[3].max(1) as f64), "false_drop_percent": round2(100.0 * x[4] as f64 / x[5].max(1) as f64) }))).collect();
+    let out = json!({ "label": a.label, "hw": hw::detect(), "takes": takes.len(), "by_kind": table, "all": tot, "gate_ms_normal": summary(&gate_ms), "stt_ms": summary(&stt_ms), "realtime": rt, "tachys_mismatches": mism, "fail": fail, "per_take": per });
+    std::fs::write(&a.out, serde_json::to_string_pretty(&out).unwrap()).unwrap();
+    eprintln!("[mix] wrote {}", a.out.display());
+    if !fail.is_empty() {
+        eprintln!("[mix] FAIL: {}", fail.join("; "));
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
 }

@@ -5,6 +5,14 @@ use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerM
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// A transcript with its tokens and their start times (seconds into the input).
+#[derive(Debug, Clone, Default)]
+pub struct Timed {
+    pub text: String,
+    pub tokens: Vec<String>,
+    pub times: Vec<f32>,
+}
+
 pub struct Stt {
     dir: PathBuf,
     rec: Mutex<Option<OfflineRecognizer>>,
@@ -134,6 +142,24 @@ impl Stt {
     }
 
     fn decode(&self, samples: &[f32]) -> Result<String, String> {
+        self.decode_timed(samples).map(|t| t.text)
+    }
+
+    /// Transcribe 16 kHz mono samples, with each token's start time (seconds
+    /// from the start of `samples`), for "Focus on my voice".
+    pub fn transcribe_timed(&self, samples: &[f32]) -> Result<Timed, String> {
+        if crate::audio::is_silent(samples) {
+            return Ok(Timed::default());
+        }
+        let t = std::time::Instant::now();
+        let r = self.decode_timed(samples);
+        if r.is_ok() {
+            self.note_rtf(samples.len() as f64 / 16_000.0, t.elapsed().as_secs_f64());
+        }
+        r
+    }
+
+    fn decode_timed(&self, samples: &[f32]) -> Result<Timed, String> {
         self.ensure_loaded()?;
         let g = self.rec.lock().map_err(|_| "STT lock poisoned")?;
         let rec = g.as_ref().ok_or("Speech model not loaded")?;
@@ -145,8 +171,11 @@ impl Stt {
         let stream = rec.create_stream();
         stream.accept_waveform(16_000, &audio);
         rec.decode(&stream);
-        let text = stream.get_result().map(|r| r.text).unwrap_or_default();
-        Ok(text.trim().to_string())
+        let Some(r) = stream.get_result() else { return Ok(Timed::default()) };
+        let lead = pad.len() as f32 / 16_000.0;
+        let times: Vec<f32> = r.timestamps.clone().unwrap_or_default().iter().map(|t| t - lead).collect();
+        let (tokens, times) = if times.len() == r.tokens.len() { (r.tokens.clone(), times) } else { (vec![], vec![]) };
+        Ok(Timed { text: r.text.trim().to_string(), tokens, times })
     }
 
     /// Like `transcribe` but never waits for a load or a busy decoder (for live partials).

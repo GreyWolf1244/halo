@@ -24,6 +24,21 @@ function unknownCard(u, i, speakers) {
       <div class="row mt12" style="gap:8px"><button class="btn" data-uname="${u.id}">Name this voice</button>${speakers.length ? `<button class="btn ghost" data-uthat="${u.id}">It's someone I added ▾</button>` : ''}<button class="btn ghost" data-uignore="${u.id}">Ignore</button></div></div></div></div>`;
 }
 
+const FOCUS_HINT = { relaxed: 'Drops only voices that are clearly someone else.', normal: 'The usual balance.', strict: "Drops anything that doesn't sound like you (may drop a quiet word)." };
+
+function fmtSecs(s) {
+  return s >= 90 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`;
+}
+
+function focusCard(f) {
+  if (!f) return '';
+  const level = f.level || 'normal';
+  const line = f.enrolled ? 'Words from other voices nearby are left out.' : 'Add your voice to use this. Without it, Halo keeps the voice that talks the most.';
+  const dropped = f.dropped_secs >= 1 ? ` · ${fmtSecs(f.dropped_secs)} of other voices left out so far` : '';
+  return `<div class="card" id="focus" style="--i:0"><div class="row" style="gap:16px"><div class="grow"><div style="font-size:15px;font-weight:800">Focus on my voice</div><div class="k n" style="margin-top:3px">${esc(line)}</div></div>${tog('focus', f.on)}</div>
+    ${f.on ? `<div class="row mt12" style="gap:6px;flex-wrap:wrap">${[['relaxed', 'Relaxed'], ['normal', 'Normal'], ['strict', 'Strict']].map(([v, l]) => `<button class="pillb ${level === v ? 'on' : ''}" data-focus-level="${v}">${l}</button>`).join('')}</div><div class="k n mt8">${esc(FOCUS_HINT[level] || '')}${esc(dropped)}</div>` : ''}</div>`;
+}
+
 export async function render(el, ctx) {
   ctxRef = ctx; elRef = el;
   const data = await ctx.call('speakers_list');
@@ -33,6 +48,7 @@ export async function render(el, ctx) {
       <div class="row"><span class="k">Auto-detect speaker</span>${tog('auto', data.auto)}</div></div>
     <div class="spk-grid">
       <div class="spk-col stagger" id="col">
+        ${focusCard(data.focus)}
         ${sp.map(speakerCard).join('')}
         ${data.unknown.map((u, i) => unknownCard(u, sp.length + i, sp)).join('')}
         <div class="card dashed click row" id="add" style="gap:14px;--i:${sp.length + data.unknown.length}"><div style="width:52px;height:52px;border-radius:50%;display:grid;place-items:center;font-size:26px;background:var(--chip)">+</div><div><div style="font-size:15px;font-weight:800">Add a voice</div><div class="k n" style="margin-top:3px">For someone else who uses this computer. Takes about a minute.</div></div></div>
@@ -45,6 +61,9 @@ export async function render(el, ctx) {
   el.onclick = async (e) => {
     const t = e.target;
     if (t.closest('[data-tog="auto"]')) { const on = !t.closest('.tog').classList.contains('on'); t.closest('.tog').classList.toggle('on', on); ctx.setSettings({ auto_speaker: on }); }
+    if (t.closest('[data-tog="focus"]')) { const on = !t.closest('.tog').classList.contains('on'); await ctx.setSettings({ focus_voice: on ? 'on' : 'off' }); return render(el, ctx); }
+    const fl = t.closest('[data-focus-level]');
+    if (fl) { await ctx.setSettings({ focus_level: fl.dataset.focusLevel }); return render(el, ctx); }
     if (t.closest('#add')) showEnrollIntro(false, true);
     const m = t.closest('[data-menu]');
     if (m) speakerMenu(m, sp.find((s) => s.id === +m.dataset.menu), sp);

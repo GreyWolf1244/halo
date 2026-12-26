@@ -13,6 +13,7 @@
 //! press after a long idle re-warms the models while the user talks.
 
 use crate::audio::{self, Recorder};
+use halo_engine::focus::{FocusCfg, Gate, Pending};
 use halo_engine::{core, hw::Mode, tachys::Tachys};
 use crate::db::{Dictation, Latency, Speaker};
 use crate::{models, now_ms, tray, AppState};
@@ -37,6 +38,8 @@ pub struct Session {
     target: Target,
     latched: bool,
     live_speaker: Arc<Mutex<Option<(i64, u8)>>>,
+    /// Speaker ids in the order the take's focus profiles were given.
+    focus_ids: Vec<i64>,
 }
 
 fn emit<S: Serialize + Clone>(app: &AppHandle, ev: &str, payload: S) {
@@ -262,6 +265,49 @@ fn speaker_at_release(st: &AppState, settings: &crate::settings::Settings) -> bo
     speaker_wanted(st, settings) && !halo_engine::hw::detect().low_core()
 }
 
+/// "Focus on my voice" for a take (v0.2.0): on by default when a voice is
+/// enrolled ("auto"); needs the speaker model. Returns the config and the
+/// speaker ids its profiles stand for.
+fn focus_cfg(st: &AppState, settings: &crate::settings::Settings) -> Option<(FocusCfg, Vec<i64>)> {
+    if !models::is_ready(&st.models_dir, &models::SPEAKER) {
+        return None;
+    }
+    let speakers = st.db.lock().unwrap().speakers();
+    let on = match settings.focus_voice.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => !speakers.is_empty(),
+    };
+    if !on {
+        return None;
+    }
+    let cfg = FocusCfg { spk: st.spk.clone(), profiles: speakers.iter().map(|s| s.centroid.clone()).collect(), sens: halo_core::focus::Sensitivity::parse(&settings.focus_level) };
+    Some((cfg, speakers.iter().map(|s| s.id).collect()))
+}
+
+/// The enrolled speaker a focus decision kept, if any.
+fn focus_speaker(gate: Option<&Gate>, ids: &[i64], speakers: &[Speaker]) -> Option<Speaker> {
+    let p = gate?.decision.profile?;
+    let id = *ids.get(p)?;
+    speakers.iter().find(|s| s.id == id).cloned()
+}
+
+/// The transcript after focus (other voices masked out). Never empty when
+/// the speech model heard something.
+fn focused_text(gate: Option<&Gate>, h: &core::Heard) -> String {
+    match gate {
+        Some(g) => {
+            let t = g.apply(h);
+            if t.trim().is_empty() {
+                h.raw.clone()
+            } else {
+                t
+            }
+        }
+        None => h.raw.clone(),
+    }
+}
+
 /// Speed / Balanced / Quality in effect ("auto" follows the hardware tier).
 pub fn speed_mode(st: &AppState, settings: &crate::settings::Settings) -> Mode {
     Mode::resolve(&settings.speed, *st.tier.lock().unwrap())
@@ -294,18 +340,23 @@ fn fast_cleanup() -> bool {
 }
 
 /// What the speculative pass runs: layers 1-3 on the canonical input, no side effects.
-fn spec_runner(app: &AppHandle, target: Target, settings: crate::settings::Settings) -> halo_engine::tachys::Runner<core::Heard> {
+fn spec_runner(app: &AppHandle, target: Target, settings: crate::settings::Settings, focus_ids: Vec<i64>) -> halo_engine::tachys::Runner<core::Heard> {
     let app = app.clone();
-    Arc::new(move |input: &[f32], cancel: &AtomicBool| {
+    Arc::new(move |input: &[f32], gate: Option<&Gate>, cancel: &AtomicBool| {
         let st = app.state::<AppState>();
-        let want_spk = speaker_at_release(&st, &settings);
+        // With focus on, the window embeddings say who is talking.
+        let want_spk = gate.is_none() && speaker_at_release(&st, &settings);
         let h = core::hear(&st.stt, if want_spk { Some(&*st.spk) } else { None }, input, true).ok()?;
-        if cancel.load(Ordering::SeqCst) || h.raw.trim().is_empty() {
+        let raw = focused_text(gate, &h);
+        if cancel.load(Ordering::SeqCst) || raw.trim().is_empty() {
             return Some(h);
         }
         let speakers = st.db.lock().unwrap().speakers();
-        let speaker = h.embedding.as_ref().and_then(|e| match_speaker(&speakers, e)).map(|(s, _)| s);
-        let (dict, _cmd, working, style, use_llm) = cleanup_plan(&st, &settings, &h.raw, speaker.as_ref(), &target.app_key);
+        let speaker = match gate {
+            Some(_) => focus_speaker(gate, &focus_ids, &speakers),
+            None => h.embedding.as_ref().and_then(|e| match_speaker(&speakers, e)).map(|(s, _)| s),
+        };
+        let (dict, _cmd, working, style, use_llm) = cleanup_plan(&st, &settings, &raw, speaker.as_ref(), &target.app_key);
         if use_llm {
             let fixes: Vec<(String, String)> = speaker.as_ref().map(|s| s.corrections.clone()).unwrap_or_default();
             let req = crate::llm::Request { text: &working, style, app: &target.app, vocab: &dict.vocab, fixes: &fixes };
@@ -369,9 +420,13 @@ pub fn start(app: &AppHandle) {
     let stop = Arc::new(AtomicBool::new(false));
     let live = rec.live.clone();
     let live_speaker = Arc::new(Mutex::new(None));
-    let tachys = Tachys::new(live.clone(), st.vad_model.as_deref(), spec_runner(app, target.clone(), settings.clone()), !fake && tachys_on());
+    let (focus, focus_ids) = match if fake { None } else { focus_cfg(&st, &settings) } {
+        Some((c, ids)) => (Some(c), ids),
+        None => (None, vec![]),
+    };
+    let tachys = Tachys::new(live.clone(), st.vad_model.as_deref(), spec_runner(app, target.clone(), settings.clone(), focus_ids.clone()), !fake && tachys_on(), focus);
     tachys.watch();
-    *st.session.lock().unwrap() = Some(Session { rec, tachys: tachys.clone(), started: pressed_at, stop: stop.clone(), target: target.clone(), latched: false, live_speaker: live_speaker.clone() });
+    *st.session.lock().unwrap() = Some(Session { rec, tachys: tachys.clone(), started: pressed_at, stop: stop.clone(), target: target.clone(), latched: false, live_speaker: live_speaker.clone(), focus_ids });
     platform::set_active(true);
     tray::set_listening(app, true);
     state(app, "listening", json!({ "target": target_json(&target), "latched": false }));
@@ -479,8 +534,8 @@ pub fn stop_and_process(app: &AppHandle) {
         let target = sess.target.clone();
         let res = match sess.rec.stop_native() {
             Ok((native, _rate)) => {
-                let (samples, heard, outcome) = sess.tachys.finish(&native);
-                process(&app, samples, heard, outcome, released, duration_ms, target, live_spk)
+                let (samples, pending, heard, outcome) = sess.tachys.finish(&native);
+                process(&app, samples, heard, pending, &sess.focus_ids, outcome, released, duration_ms, target, live_spk)
             }
             Err(e) => Err(("Microphone error".to_string(), e)),
         };
@@ -538,6 +593,8 @@ fn process(
     app: &AppHandle,
     samples: Vec<f32>,
     heard: Option<core::Heard>,
+    pending: Pending,
+    focus_ids: &[i64],
     outcome: halo_engine::tachys::Outcome,
     released: Instant,
     duration_ms: u32,
@@ -554,13 +611,16 @@ fn process(
     stage(app, "transcribe", "active", None);
     let t = Instant::now();
     let speakers = st.db.lock().unwrap().speakers();
-    let want_spk = test_transcript().is_none() && speaker_at_release(&st, &settings);
+    let focus_on = !matches!(pending, Pending::Off);
+    let want_spk = test_transcript().is_none() && !focus_on && speaker_at_release(&st, &settings);
     let h = match (test_transcript(), heard) {
         (Some(t), _) => core::Heard { raw: t.to_string(), ..Default::default() },
         (None, Some(h)) => h,
         (None, None) => core::hear(&st.stt, if want_spk { Some(&*st.spk) } else { None }, &samples, true).map_err(|e| ("Couldn't transcribe".to_string(), e))?,
     };
-    let raw = h.raw.clone();
+    // Focus on my voice: the last windows were embedded beside the speech model.
+    let (gate, focus_wait_ms) = pending.wait();
+    let raw = focused_text(gate.as_ref(), &h);
     let hear_ms = ms(t);
     lat.stt = Some(if hit { 0 } else { h.stt_ms as u32 });
     stage(app, "transcribe", "done", lat.stt);
@@ -572,7 +632,19 @@ fn process(
     let mut speaker: Option<Speaker> = None;
     let mut speaker_conf = 0u8;
     let embedding: Option<Vec<f32>> = h.embedding.clone();
-    if want_spk {
+    if let Some(mut s) = focus_speaker(gate.as_ref(), focus_ids, &speakers) {
+        // The voice focus kept is an enrolled one: it adapts only from the
+        // windows that matched it with high confidence (never from other voices).
+        let d = &gate.as_ref().unwrap().decision;
+        speaker_conf = voice::confidence(d.score, 0.3);
+        if let Some(a) = &d.adapt {
+            s.centroid = voice::adapt(&s.centroid, a, s.samples, 50);
+            s.samples += 1;
+            s.learned_secs += d.adapt_secs as f64;
+        }
+        st.db.lock().unwrap().update_speaker_voice(s.id, &s.centroid, s.samples, s.learned_secs, now_ms());
+        speaker = Some(s);
+    } else if want_spk {
         stage(app, "speaker", "active", None);
         let t = Instant::now();
         if let Some(e) = &embedding {
@@ -689,6 +761,16 @@ fn process(
         let llm_prompt = st.llm.calib().map(|c| c.prompt_ms_per_token);
         let t = halo_engine::hw::detect().tier(halo_engine::hw::stt_rtf(&st.stt), llm_prompt);
         crate::set_tier(&st, t);
+    }
+    if let Some(g) = &gate {
+        if g.decision.dropped_secs > 0.0 {
+            let mut s = st.settings.lock().unwrap();
+            s.focus_dropped_secs += g.decision.dropped_secs as f64;
+            let _ = s.save(&st.settings_path);
+        }
+        if debug_keys() {
+            eprintln!("[halo] focus {:?} windows {} dropped {:.2} s, embedded while held {:.0} ms, waited at release {:.0} ms", g.decision.mode, g.windows.len(), g.decision.dropped_secs, outcome.focus_hold_ms, focus_wait_ms);
+        }
     }
     if debug_keys() {
         eprintln!(

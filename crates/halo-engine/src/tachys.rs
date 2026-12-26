@@ -12,6 +12,7 @@
 //! text is identical either way (CI checks Tachys on vs off).
 
 use crate::audio::Live;
+use crate::focus::{Focus, FocusCfg, Gate, Pending};
 use crate::vad::{self, VadTracker};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,14 +20,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// The heavy part of the release path, run on a canonical input. It must be a
-/// pure function of the input (side effects wait for the release), and should
+/// The heavy part of the release path, run on a canonical input and the
+/// take's focus decision (None when "Focus on my voice" is off). It must be a
+/// pure function of those (side effects wait for the release), and should
 /// give up early when `cancel` is set.
-pub type Runner<T> = Arc<dyn Fn(&[f32], &AtomicBool) -> Option<T> + Send + Sync>;
+pub type Runner<T> = Arc<dyn Fn(&[f32], Option<&Gate>, &AtomicBool) -> Option<T> + Send + Sync>;
 
 struct Job<T> {
     cut: usize,
     input: Arc<Vec<f32>>,
+    gate: Option<Gate>,
     cancel: Arc<AtomicBool>,
     slot: Arc<(Mutex<Option<Option<T>>>, Condvar)>,
     handle: Option<JoinHandle<()>>,
@@ -51,6 +54,10 @@ pub struct Outcome {
     pub trimmed_secs: f32,
     /// Time to bring the voice detector up to date and build the input.
     pub vad_ms: f64,
+    /// Focus on my voice: ms spent embedding windows while the key was held,
+    /// and whether the release still had windows to embed.
+    pub focus_hold_ms: f64,
+    pub focus_at_release: bool,
 }
 
 struct Inner<T> {
@@ -64,6 +71,7 @@ pub struct Tachys<T: Send + 'static> {
     live: Live,
     runner: Runner<T>,
     speculate: bool,
+    focus: Option<Focus>,
     inner: Mutex<Inner<T>>,
     stop: Arc<AtomicBool>,
     watcher: Mutex<Option<JoinHandle<()>>>,
@@ -75,9 +83,12 @@ impl<T: Send + 'static> Tachys<T> {
     /// `speculate` false keeps the canonical input (same text) but never runs
     /// ahead: that is "Tachys off" for A/B runs. With no voice detector model
     /// the whole take is used, as before.
-    pub fn new(live: Live, vad_model: Option<&Path>, runner: Runner<T>, speculate: bool) -> Arc<Self> {
+    ///
+    /// `focus`: "Focus on my voice" (needs the voice detector; ignored without it).
+    pub fn new(live: Live, vad_model: Option<&Path>, runner: Runner<T>, speculate: bool, focus: Option<FocusCfg>) -> Arc<Self> {
         let vad = vad_model.and_then(|m| VadTracker::new(m, live.rate).map_err(|e| eprintln!("[halo] vad: {e}")).ok());
-        Arc::new(Tachys { live, runner, speculate, inner: Mutex::new(Inner { vad, consumed: 0, job: None, started: 0 }), stop: Arc::new(AtomicBool::new(false)), watcher: Mutex::new(None), epoch: Default::default() })
+        let focus = if vad.is_some() { focus.map(Focus::new) } else { None };
+        Arc::new(Tachys { live, runner, speculate, focus, inner: Mutex::new(Inner { vad, consumed: 0, job: None, started: 0 }), stop: Arc::new(AtomicBool::new(false)), watcher: Mutex::new(None), epoch: Default::default() })
     }
 
     /// Start the watcher (every 40 ms while the key is held).
@@ -128,15 +139,26 @@ impl<T: Send + 'static> Tachys<T> {
     }
 
     pub fn tick(&self) {
-        let mut g = self.inner.lock().unwrap();
-        let voiced = self.catch_up(&mut g);
-        if voiced {
-            self.epoch.fetch_add(1, Ordering::SeqCst);
-            // They're talking again: whatever ran ahead is stale.
-            if let Some(j) = &g.job {
-                j.cancel.store(true, Ordering::SeqCst);
+        let todo = {
+            let mut g = self.inner.lock().unwrap();
+            let voiced = self.catch_up(&mut g);
+            if voiced {
+                self.epoch.fetch_add(1, Ordering::SeqCst);
+                // They're talking again: whatever ran ahead is stale.
+                if let Some(j) = &g.job {
+                    j.cancel.store(true, Ordering::SeqCst);
+                }
             }
+            match (&self.focus, g.vad.as_ref()) {
+                (Some(f), Some(v)) => f.todo(v.audio16(), v.segments()),
+                _ => vec![],
+            }
+        };
+        // Embed newly closed speech segments while the key is held (no lock held).
+        if let Some(f) = &self.focus {
+            f.embed_todo(todo);
         }
+        let mut g = self.inner.lock().unwrap();
         if !self.speculate {
             return;
         }
@@ -144,8 +166,12 @@ impl<T: Send + 'static> Tachys<T> {
         if g.consumed < cut {
             return; // the quiet tail hasn't been heard yet
         }
+        let gate = match (&self.focus, g.vad.as_ref()) {
+            (Some(f), Some(v)) => Some(f.gate(v.audio16(), v.segments())),
+            _ => None,
+        };
         if let Some(j) = &g.job {
-            if j.cut == cut && !j.cancel.load(Ordering::SeqCst) {
+            if j.cut == cut && j.gate == gate && !j.cancel.load(Ordering::SeqCst) {
                 return; // already running (or done) for exactly this input
             }
             j.cancel.store(true, Ordering::SeqCst);
@@ -156,11 +182,12 @@ impl<T: Send + 'static> Tachys<T> {
         };
         let prev = g.job.take();
         g.started += 1;
-        g.job = Some(self.spawn(cut, input, prev));
+        g.job = Some(self.spawn(cut, input, gate, prev));
     }
 
-    fn spawn(&self, cut: usize, input: Vec<f32>, prev: Option<Job<T>>) -> Job<T> {
+    fn spawn(&self, cut: usize, input: Vec<f32>, gate: Option<Gate>, prev: Option<Job<T>>) -> Job<T> {
         let input = Arc::new(input);
+        let g2 = gate.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let slot: Arc<(Mutex<Option<Option<T>>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
         let (i2, c2, s2, run) = (input.clone(), cancel.clone(), slot.clone(), self.runner.clone());
@@ -173,19 +200,20 @@ impl<T: Send + 'static> Tachys<T> {
                         let _ = h.join();
                     }
                 }
-                let r = if c2.load(Ordering::SeqCst) { None } else { run(&i2, &c2) };
+                let r = if c2.load(Ordering::SeqCst) { None } else { run(&i2, g2.as_ref(), &c2) };
                 let r = if c2.load(Ordering::SeqCst) { None } else { r };
                 *s2.0.lock().unwrap() = Some(r);
                 s2.1.notify_all();
             })
             .ok();
-        Job { cut, input, cancel, slot, handle, started: Instant::now() }
+        Job { cut, input, gate, cancel, slot, handle, started: Instant::now() }
     }
 
     /// The key was released and the recorder stopped; `all` is the whole take
-    /// at the mic rate. Returns the canonical input and, on a hit, the
-    /// speculative result (waiting for it if it is still running).
-    pub fn finish(&self, all: &[f32]) -> (Vec<f32>, Option<T>, Outcome) {
+    /// at the mic rate. Returns the canonical input, the focus decision (ready,
+    /// or still embedding the last segment beside the speech model) and, on a
+    /// hit, the speculative result (waiting for it if it is still running).
+    pub fn finish(&self, all: &[f32]) -> (Vec<f32>, Pending, Option<T>, Outcome) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.watcher.lock().unwrap().take() {
             let _ = h.join();
@@ -205,12 +233,33 @@ impl<T: Send + 'static> Tachys<T> {
         }
         let cut = g.vad.as_ref().and_then(|v| v.cut_native()).filter(|c| *c < all.len());
         let input = vad::canonical_input(all, self.live.rate, cut);
+        let pending = match self.focus.as_ref() {
+            Some(f) => {
+                let v = g.vad.as_mut().unwrap();
+                v.flush();
+                f.gate_at_release(v.audio16(), v.segments())
+            }
+            None => Pending::Off,
+        };
         let mut out = Outcome { started: g.started, trimmed_secs: cut.map(|c| (all.len() - c) as f32 / self.live.rate as f32).unwrap_or(0.0), vad_ms: t.elapsed().as_secs_f64() * 1000.0, ..Default::default() };
-        let Some(mut job) = g.job.take() else { return (input, None, out) };
+        if let Some(f) = &self.focus {
+            out.focus_hold_ms = *f.hold_ms.lock().unwrap();
+            out.focus_at_release = matches!(pending, Pending::Running(..));
+        }
+        let Some(mut job) = g.job.take() else { return (input, pending, None, out) };
         drop(g);
-        if *job.input != input || job.cancel.load(Ordering::SeqCst) {
+        let gate_now = match &pending {
+            Pending::Ready(gt) => Some(gt.clone()),
+            _ => None,
+        };
+        let same_gate = match &pending {
+            Pending::Off => job.gate.is_none(),
+            Pending::Ready(_) => job.gate == gate_now,
+            Pending::Running(..) => false, // windows the pass never saw
+        };
+        if *job.input != input || !same_gate || job.cancel.load(Ordering::SeqCst) {
             job.cancel.store(true, Ordering::SeqCst);
-            return (input, None, out); // stale; it winds down on its own
+            return (input, pending, None, out); // stale; it winds down on its own
         }
         let w = Instant::now();
         let r = {
@@ -227,7 +276,7 @@ impl<T: Send + 'static> Tachys<T> {
         out.waited_ms = w.elapsed().as_secs_f64() * 1000.0;
         out.hit = r.is_some();
         let _ = job.started;
-        (input, r, out)
+        (input, pending, r, out)
     }
 
     /// Esc / cancel: stop everything, drop any pass.

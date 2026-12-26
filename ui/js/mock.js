@@ -102,7 +102,7 @@ const db = {
     app_styles: { 'google-docs': 'formal', winword: 'formal', 'word-web': 'formal', outlook: 'formal', gmail: 'formal', discord: 'casual', slack: 'casual', whatsapp: 'casual' },
     search_mode: 'strip', pill_edge: 'bottom', pill_pos: 0.5, pill_idle: true, pill_locked: false, theme: 'dark', accent: 'aurora', reduce_motion: false,
     history_days: 0, keep_audio: false, audio_days: 7, autostart: true, restore_clipboard: true,
-    layers: { speaker: true, cleanup: true, grammar: true, smart_insert: true }, llm_size: '1.5b', speed: 'auto', auto_speaker: true, onboarded: true, user_name: 'Daniel', paused: false, hotkey_label: 'Right Alt',
+    layers: { speaker: true, cleanup: true, grammar: true, smart_insert: true }, llm_size: '1.5b', speed: 'auto', auto_speaker: true, focus_voice: 'auto', focus_level: 'normal', focus_dropped_secs: 12, onboarded: true, user_name: 'Daniel', paused: false, hotkey_label: 'Right Alt',
   },
   speakers: [
     { id: 1, name: 'Daniel', color: '#ffcf6b', is_me: true, samples: 312, learned_min: 42, level: 4, progress: 0.4, to_next_min: 18, style: 'auto', corrections: 9, vocab: ['VEXcode', 'PID', 'odometry', 'Ridge', 'drivetrain', 'ratchet'], words: 48213, dictations: 1106, last_used: Date.now() },
@@ -220,7 +220,7 @@ const HANDLERS = {
   history_edit: ({ id, content }) => { const d = db.history.find((x) => x.id === id); d.edited_text = content; d.edited_words = diffWords(d.final_text, content).filter((o) => o.op !== 'eq').length; return { ...d }; },
   history_audio: () => { throw 'No audio saved for this dictation'; },
   copy_text: () => {},
-  speakers_list: () => ({ speakers: db.speakers, unknown: db.unknown, auto: db.settings.auto_speaker }),
+  speakers_list: () => ({ speakers: db.speakers, unknown: db.unknown, auto: db.settings.auto_speaker, focus: { on: db.settings.focus_voice === 'on' || (db.settings.focus_voice !== 'off' && db.speakers.length > 0), level: db.settings.focus_level, dropped_secs: db.settings.focus_dropped_secs, enrolled: db.speakers.length > 0 } }),
   speaker_rename: ({ id, name }) => { db.speakers.find((s) => s.id === id).name = name; },
   speaker_delete: ({ id }) => { db.speakers = db.speakers.filter((s) => s.id !== id); },
   speaker_style: ({ id, style }) => { db.speakers.find((s) => s.id === id).style = style; },

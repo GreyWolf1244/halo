@@ -131,11 +131,14 @@ pub fn stt_rtf(stt: &crate::stt::Stt) -> Option<f64> {
     stt.recent_rtf().or(stt.warm_rtf().map(|r| r * 0.5))
 }
 
-/// Generation threads for the cleanup model: every logical CPU up to 8 (the
-/// speech and speaker models are idle by the time it runs; the v0.1.7 grid
-/// measured 4 threads faster than 2 on a 2-core/4-thread runner).
+/// Generation threads for the cleanup model: physical cores (at least 2 when
+/// there are 2 CPUs), at most 8. Every logical CPU was ~10 % faster for the
+/// cleanup alone, but the model also loads and prefetches while the speech
+/// model works, and on a 2-core/4-thread runner that contention made the
+/// first press after launch ~0.7 s slower (bench run 51864749000).
 pub fn llm_threads() -> i32 {
-    detect().logical.clamp(1, 8) as i32
+    let h = detect();
+    h.physical.max(2.min(h.logical)).clamp(1, 8) as i32
 }
 
 /// Speech-model threads: physical cores, at most 4.

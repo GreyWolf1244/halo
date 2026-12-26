@@ -16,7 +16,8 @@
 //! real cleanup updates the decode speed, so `estimate_ms` can tell before a
 //! call whether it fits a budget, and `cleanup_within` gives up on a call
 //! that runs past it (the caller inserts the rule-based text instead).
-//! Threads: every logical CPU (the speech models are idle when it runs).
+//! Threads: physical cores (see crate::hw::llm_threads). A stale background
+//! prefetch is cancelled when the release needs the model for other text.
 //! Prompt-lookup stays off (slower on the 48-sentence set). New-token cap:
 //! about the input's length (cleanup only shortens).
 
@@ -148,6 +149,9 @@ pub struct Llm {
     run: Mutex<()>,
     /// Memo key of the cleanup running now (the speculative pass's, usually).
     in_flight: Mutex<Option<String>>,
+    /// The background cleanup `prefetch` started (memo key, cancel flag), so
+    /// a release with different text can stop it instead of queueing behind it.
+    prefetch_cancel: Mutex<Option<(String, Arc<AtomicBool>)>>,
 }
 
 #[derive(Deserialize)]
@@ -214,7 +218,7 @@ fn backend() -> Result<&'static LlamaBackend, String> {
 
 impl Llm {
     pub fn new(path: PathBuf) -> Self {
-        Llm { path: Mutex::new(path), model: Mutex::new(None), session: Mutex::new(None), opts: Mutex::new(Opts::default()), memo: Mutex::new(VecDeque::new()), stats: Mutex::new((0, 0, 0)), calib: Mutex::new(None), run: Mutex::new(()), in_flight: Mutex::new(None) }
+        Llm { path: Mutex::new(path), model: Mutex::new(None), session: Mutex::new(None), opts: Mutex::new(Opts::default()), memo: Mutex::new(VecDeque::new()), stats: Mutex::new((0, 0, 0)), calib: Mutex::new(None), run: Mutex::new(()), in_flight: Mutex::new(None), prefetch_cancel: Mutex::new(None) }
     }
 
     pub fn opts(&self) -> Opts {
@@ -356,6 +360,18 @@ impl Llm {
     /// skip the call when the warm-up timing predicts it won't fit, and cancel
     /// it when it runs past. `Within::Done` only for a real answer.
     pub fn cleanup_within(self: &Arc<Self>, r: &Request, budget: Duration) -> Within {
+        // A background cleanup of other (older) text would hold the model and
+        // the CPU while this release waits: stop it.
+        {
+            let key = Self::memo_key(r);
+            let mut g = self.prefetch_cancel.lock().unwrap();
+            if let Some((k, flag)) = g.as_ref() {
+                if *k != key {
+                    flag.store(true, Ordering::SeqCst);
+                    *g = None;
+                }
+            }
+        }
         let o = self.opts();
         if o.memo {
             let k = Self::memo_key(r);
@@ -403,11 +419,27 @@ impl Llm {
         if self.memo.lock().unwrap().iter().any(|(k, _)| *k == Self::memo_key(r)) {
             return;
         }
+        let key = Self::memo_key(r);
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = self.prefetch_cancel.lock().unwrap();
+            if let Some((k, old)) = g.as_ref() {
+                if *k == key {
+                    return; // already running for this text
+                }
+                old.store(true, Ordering::SeqCst); // newer text replaces it
+            }
+            *g = Some((key, flag.clone()));
+        }
         let (text_, app, vocab, fixes, style) = (r.text.to_string(), r.app.to_string(), r.vocab.to_vec(), r.fixes.to_vec(), r.style);
         let me = self.clone();
         std::thread::spawn(move || {
             let req = Request { text: &text_, style, app: &app, vocab: &vocab, fixes: &fixes };
-            let _ = me.cleanup(&req);
+            let _ = me.cleanup_with(&req, &flag);
+            let mut g = me.prefetch_cancel.lock().unwrap();
+            if g.as_ref().map(|(_, f)| Arc::ptr_eq(f, &flag)).unwrap_or(false) {
+                *g = None;
+            }
         });
     }
 

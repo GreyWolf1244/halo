@@ -74,7 +74,8 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: bench-models
-          key: bench-models-1
+          # -2: upstream re-uploaded the Parakeet archive on 2026-12-25 (encoder weights in encoder.int8.weights); bench what users now download.
+          key: bench-models-2
 
       - name: Models (Parakeet, ERes2Net, Qwen 2.5 0.5B + 1.5B)
         shell: bash

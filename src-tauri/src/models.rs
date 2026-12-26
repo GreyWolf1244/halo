@@ -25,8 +25,10 @@ pub const STT: Spec = Spec {
     id: "stt",
     name: "Parakeet TDT 0.6B v2",
     url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
-    sha256: "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714",
-    size: 482_440_461,
+    // Re-uploaded upstream on 2026-12-25 (encoder weights now in a separate
+    // encoder.int8.weights file); v0.2.0's old pin made its download loop forever.
+    sha256: "32138e576b4f074155bb3c51f3a7c242c741948b5fce2c6e670cfbf43ccd4775",
+    size: 482_423_982,
     kind: Kind::TarBz2,
     dest: "parakeet-tdt-0.6b-v2-int8",
 };
@@ -92,11 +94,19 @@ pub fn dest_path(dir: &Path, spec: &Spec) -> PathBuf {
     dir.join(spec.dest)
 }
 
+/// The encoder keeps its weights in encoder.int8.weights since the
+/// 2026-12-25 re-upload; copies from before that have them inside the .onnx
+/// (about 650 MB) and stay valid, so nobody has to download again.
+const ENCODER_WEIGHTS: &str = "encoder.int8.weights";
+
 pub fn is_ready(dir: &Path, spec: &Spec) -> bool {
     let p = dest_path(dir, spec);
     match spec.kind {
         Kind::File => fs::metadata(&p).map(|m| m.len() == spec.size).unwrap_or(false),
-        Kind::TarBz2 => STT_FILES.iter().all(|f| p.join(f).is_file()),
+        Kind::TarBz2 => {
+            STT_FILES.iter().all(|f| p.join(f).is_file())
+                && (p.join(ENCODER_WEIGHTS).is_file() || fs::metadata(p.join(STT_FILES[0])).map(|m| m.len() > 200_000_000).unwrap_or(false))
+        }
     }
 }
 
@@ -104,7 +114,7 @@ pub fn disk_bytes(dir: &Path, spec: &Spec) -> u64 {
     let p = dest_path(dir, spec);
     match spec.kind {
         Kind::File => fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
-        Kind::TarBz2 => STT_FILES.iter().map(|f| fs::metadata(p.join(f)).map(|m| m.len()).unwrap_or(0)).sum(),
+        Kind::TarBz2 => fs::read_dir(&p).map(|it| it.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0),
     }
 }
 
@@ -148,6 +158,11 @@ fn job<'a>(dest: &'a Path, spec: &'static Spec) -> halo_dl::Job<'a> {
 /// or "error" event, so the UI never waits forever.
 pub fn fetch(app: &AppHandle, dir: &Path, spec: &'static Spec, cancel: &AtomicBool) -> Result<(), String> {
     let dest = dest_path(dir, spec);
+    if !is_ready(dir, spec) {
+        // A folder that isn't complete (say, the encoder's weights file went
+        // missing) must not count as done inside halo-dl either.
+        let _ = halo_dl::remove_dir_retry(&dest);
+    }
     let opts = halo_dl::Opts { user_agent: format!("Halo/{} (model downloader)", env!("CARGO_PKG_VERSION")), ..Default::default() };
     let r = halo_dl::fetch(&job(&dest, spec), cancel, &opts, &mut |t| {
         emit(app, Progress { id: spec.id, phase: t.phase.as_str(), done: t.done, total: t.total, rate: t.rate, message: None });

@@ -26,6 +26,8 @@ enum Act {
     Fail,
     /// Send this many more bytes than the request's start, then go silent.
     StallAfter(u64),
+    /// No Content-Length (stream until close); a ranged request gets a bare 416.
+    NoLength,
 }
 
 struct Server {
@@ -84,6 +86,15 @@ fn handle(mut c: TcpStream, body: &[u8], act: Act, ranges: &Mutex<Vec<u64>>, sto
         Act::Silent => return hold(stop),
         Act::Fail => {
             let _ = c.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        Act::NoLength => {
+            if start > 0 {
+                let _ = c.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else {
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = c.write_all(body);
+            }
             return;
         }
         _ => {}
@@ -304,6 +315,59 @@ fn a_server_that_keeps_failing_ends_in_an_error_not_a_spinner() {
     assert!(r.unwrap_err().contains("2 tries"));
 }
 
+/// v0.2.0's "stuck at the end": the speech model on the server was replaced
+/// by a slightly smaller file, so the download ended 16 KB short of the
+/// pinned size and v0.2.0 asked for the missing bytes forever.
+#[test]
+fn a_changed_file_on_the_server_is_a_clear_error_not_an_endless_loop() {
+    let (body, _) = archive();
+    let n = body.len() as u64;
+    let pinned = n + 16_479;
+    let srv = serve(body.clone(), vec![], Act::Full);
+    let dir = tmpdir("changed");
+    let dest = dir.join("parakeet");
+    let (r, _, took) = run(srv.url.clone(), "00".repeat(32), pinned, Kind::TarBz2, dest.clone(), Arc::new(AtomicBool::new(false)), opts(), Duration::from_secs(20));
+    let e = r.unwrap_err();
+    assert!(e.contains("has changed") && e.contains(&n.to_string()), "{e}");
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 1, "no retries for a different file");
+    assert!(took < Duration::from_secs(3));
+
+    // Same, resuming an old .part (the size comes from Content-Range).
+    std::fs::write(part_path(&dest, &srv.url), &body[..1000]).unwrap();
+    let (r, _, _) = run(srv.url.clone(), "00".repeat(32), pinned, Kind::TarBz2, dest.clone(), Arc::new(AtomicBool::new(false)), opts(), Duration::from_secs(20));
+    assert!(r.unwrap_err().contains("has changed"));
+
+    // A server that doesn't say the size: bounded restarts, then an error.
+    let srv = serve(body.clone(), vec![], Act::NoLength);
+    let (r, _, took) = run(srv.url.clone(), "00".repeat(32), pinned, Kind::TarBz2, dir.join("p2"), Arc::new(AtomicBool::new(false)), opts(), Duration::from_secs(30));
+    let e = r.unwrap_err();
+    assert!(e.contains("different file"), "{e}");
+    assert!(srv.hits.load(Ordering::SeqCst) <= 6, "hits {}", srv.hits.load(Ordering::SeqCst));
+    assert!(took < Duration::from_secs(10));
+}
+
+#[test]
+fn a_missing_file_fails_at_once() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/gone.tar.bz2", l.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            h.fetch_add(1, Ordering::SeqCst);
+            let mut b = [0u8; 2048];
+            let _ = c.read(&mut b);
+            let _ = c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let dir = tmpdir("gone");
+    let (r, _, _) = run(url, "00".repeat(32), 1000, Kind::TarBz2, dir.join("p"), Arc::new(AtomicBool::new(false)), opts(), Duration::from_secs(10));
+    let e = r.unwrap_err();
+    assert!(e.contains("404"), "{e}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn a_corrupt_download_is_discarded_and_leftovers_are_cleaned() {
     let (body, files) = archive();
@@ -340,7 +404,8 @@ fn single_file_models_verify_with_progress() {
     assert!(!part_path(&dest, &srv.url).exists());
 }
 
-/// The real speech model (same URL and pin as src-tauri/src/models.rs): the
+/// The real speech model (same URL and pin as src-tauri/src/models.rs; re-uploaded
+/// upstream on 2026-12-25 with the encoder weights in encoder.int8.weights): the
 /// one-pass hash + unpack must accept the published archive. CI runs it with
 /// `-- --ignored` in release mode and prints how long each phase took.
 #[test]
@@ -349,15 +414,15 @@ fn real_parakeet_archive_downloads_verifies_and_unpacks() {
     let dir = tmpdir("real");
     let dest = dir.join("parakeet-tdt-0.6b-v2-int8");
     let url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2";
-    let size = 482_440_461;
+    let size = 482_423_982;
     let t0 = Instant::now();
-    let (r, ticks, took) = run(url.into(), "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714".into(), size, Kind::TarBz2, dest.clone(), Arc::new(AtomicBool::new(false)), Opts::default(), Duration::from_secs(1500));
+    let (r, ticks, took) = run(url.into(), "32138e576b4f074155bb3c51f3a7c242c741948b5fce2c6e670cfbf43ccd4775".into(), size, Kind::TarBz2, dest.clone(), Arc::new(AtomicBool::new(false)), Opts::default(), Duration::from_secs(1500));
     r.expect("real archive");
     let first = |p: Phase| ticks.iter().position(|t| t.phase == p);
     let ex: Vec<u64> = ticks.iter().filter(|t| t.phase == Phase::Extract).map(|t| t.done).collect();
     println!("real parakeet: total {took:?} ({:?} since start), {} download ticks, {} extract ticks, extract started at tick {:?}", t0.elapsed(), ticks.iter().filter(|t| t.phase == Phase::Download).count(), ex.len(), first(Phase::Extract));
     assert!(ex.iter().filter(|&&d| d > 0).count() >= 3 && ex.windows(2).all(|w| w[1] >= w[0]) && *ex.last().unwrap() == size);
-    for f in NEED {
+    for f in NEED.iter().chain(&["encoder.int8.weights"]) {
         let l = std::fs::metadata(dest.join(f)).unwrap().len();
         println!("  {f}: {l} bytes");
         assert!(l > 0);

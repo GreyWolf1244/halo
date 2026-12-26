@@ -29,6 +29,23 @@ use std::time::{Duration, Instant};
 pub const PAUSED: &str = "Paused";
 pub const CORRUPT: &str = "The download was corrupted, so it was discarded. Try again.";
 
+/// The user-facing error when the file on the server is not the one Halo
+/// pinned (its size differs). Retrying can't help, so it is never retried.
+pub fn changed_msg(server: u64, expected: u64) -> String {
+    format!("The model file on the download server has changed ({server} bytes, Halo expects {expected}), so Halo can't check it. Look for a Halo update in Settings > Updates.")
+}
+
+/// How one request ended badly.
+#[derive(Debug)]
+enum Fail {
+    /// Try again (resuming), with backoff unless bytes arrived.
+    Retry(String),
+    /// The .part was discarded; start over from zero (limited).
+    Restart(String),
+    /// Retrying can't help (the file changed, it's gone, access denied).
+    Fatal(String),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     /// A .tar.bz2 whose single top-level folder is unpacked into `dest`.
@@ -186,6 +203,7 @@ fn download_all(client: &reqwest::blocking::Client, job: &Job, part: &Path, canc
         have = 0;
     }
     let mut fails = 0u32;
+    let mut restarts = 0u32;
     while have < job.size {
         if paused(cancel) {
             return Err(PAUSED.into());
@@ -203,11 +221,22 @@ fn download_all(client: &reqwest::blocking::Client, job: &Job, part: &Path, canc
         if have >= job.size {
             break;
         }
+        let restarted = matches!(r, Err(Fail::Restart(_)));
         let why = match r {
             Ok(()) => "the connection closed early".to_string(),
-            Err(e) => e,
+            Err(Fail::Fatal(e)) => return Err(e),
+            Err(Fail::Restart(e)) | Err(Fail::Retry(e)) => e,
         };
-        if got > 0 {
+        if restarted {
+            // Starting over more than twice means the server keeps sending
+            // something other than the pinned file: stop instead of
+            // downloading it again and again.
+            restarts += 1;
+            have = 0;
+            if restarts > 2 {
+                return Err(format!("Download failed: {why} (the server keeps sending a different file than Halo expects; look for a Halo update in Settings > Updates)"));
+            }
+        } else if got > 0 {
             // Progress: start counting again and resume right away.
             fails = 0;
             nap(Duration::from_millis(200), cancel);
@@ -224,8 +253,9 @@ fn download_all(client: &reqwest::blocking::Client, job: &Job, part: &Path, canc
 }
 
 enum Msg {
-    /// Status code and, for 206, where the server's range starts.
-    Head(u16, Option<u64>),
+    /// Status code, where a 206 range starts, and the whole file's size when
+    /// the server says (Content-Range total, or Content-Length of a 200).
+    Head(u16, Option<u64>, Option<u64>),
     Data(Vec<u8>),
     End,
     Err(String),
@@ -236,9 +266,14 @@ fn range_start(v: &str) -> Option<u64> {
     v.trim().strip_prefix("bytes")?.trim().split('-').next()?.trim().parse().ok()
 }
 
+fn range_total(v: &str) -> Option<u64> {
+    // "bytes 123-456/789" or "bytes */789"
+    v.trim().rsplit('/').next()?.trim().parse().ok()
+}
+
 /// One request from `have` to the end. Returns how many new bytes reached
 /// the file, and why it ended.
-fn download_range(client: &reqwest::blocking::Client, job: &Job, part: &Path, have: u64, cancel: &AtomicBool, opts: &Opts, on: &mut dyn FnMut(Tick)) -> (u64, Result<(), String>) {
+fn download_range(client: &reqwest::blocking::Client, job: &Job, part: &Path, have: u64, cancel: &AtomicBool, opts: &Opts, on: &mut dyn FnMut(Tick)) -> (u64, Result<(), Fail>) {
     let mut req = client.get(job.url);
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
@@ -257,8 +292,14 @@ fn download_range(client: &reqwest::blocking::Client, job: &Job, part: &Path, ha
                         return;
                     }
                 };
-                let start = resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(range_start);
-                if tx.send(Msg::Head(resp.status().as_u16(), start)).is_err() {
+                let status = resp.status().as_u16();
+                let cr = resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).map(str::to_string);
+                let start = cr.as_deref().and_then(range_start);
+                let total = match status {
+                    200 => resp.content_length(),
+                    _ => cr.as_deref().and_then(range_total),
+                };
+                if tx.send(Msg::Head(status, start, total)).is_err() {
                     return;
                 }
                 loop {
@@ -293,49 +334,63 @@ fn download_range(client: &reqwest::blocking::Client, job: &Job, part: &Path, ha
     let mut last_data = Instant::now();
     let mut last_tick = Instant::now();
     let mut tick_done = done;
-    let res: Result<(), String> = loop {
+    let res: Result<(), Fail> = loop {
         if paused(cancel) {
-            break Err(PAUSED.into());
+            break Err(Fail::Retry(PAUSED.into()));
         }
         if last_data.elapsed() >= opts.stall {
-            break Err(format!("no data for {} s", opts.stall.as_secs_f32().round()));
+            break Err(Fail::Retry(format!("no data for {} s", opts.stall.as_secs_f32().round())));
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Msg::Head(status, start)) => {
+            Ok(Msg::Head(status, start, total)) => {
                 last_data = Instant::now();
+                if let Some(t) = total.filter(|&t| t != job.size && (status == 200 || status == 206 || status == 416)) {
+                    // Not the file Halo pinned (v0.2.0 looped forever on this
+                    // when upstream re-uploaded the speech model).
+                    let _ = fs::remove_file(part);
+                    break Err(Fail::Fatal(changed_msg(t, job.size)));
+                }
                 if status == 206 && have > 0 && start.map_or(true, |s| s == have) {
                     match OpenOptions::new().append(true).open(part) {
                         Ok(f) => file = Some(f),
-                        Err(e) => break Err(format!("couldn't write the download: {e}")),
+                        Err(e) => break Err(Fail::Fatal(format!("Couldn't write the download: {e}"))),
                     }
                     done = have;
                 } else if (200..300).contains(&status) && status != 206 {
                     // A full answer (no range support): start over.
                     match File::create(part) {
                         Ok(f) => file = Some(f),
-                        Err(e) => break Err(format!("couldn't write the download: {e}")),
+                        Err(e) => break Err(Fail::Fatal(format!("Couldn't write the download: {e}"))),
                     }
                     done = 0;
                 } else if status == 206 {
                     let _ = fs::remove_file(part);
-                    break Err("the server resumed from the wrong place, starting over".into());
+                    break Err(Fail::Restart("the server resumed from the wrong place".into()));
                 } else if status == 416 {
                     let _ = fs::remove_file(part);
-                    break Err("the server couldn't resume, starting over".into());
+                    break Err(Fail::Restart("the server couldn't resume".into()));
+                } else if (400..500).contains(&status) && ![408, 425, 429].contains(&status) {
+                    break Err(Fail::Fatal(format!("Download failed: the server answered {status}{}", if status == 404 || status == 410 { " (the model is no longer at its download address; look for a Halo update in Settings > Updates)" } else { "" })));
                 } else {
-                    break Err(format!("the server answered {status}"));
+                    break Err(Fail::Retry(format!("the server answered {status}")));
                 }
                 tick_done = done;
                 on(Tick { phase: Phase::Download, done, total: job.size, rate: 0.0 });
             }
             Ok(Msg::Data(b)) => {
                 last_data = Instant::now();
-                let Some(f) = file.as_mut() else { break Err("no response".into()) };
+                let Some(f) = file.as_mut() else { break Err(Fail::Retry("no response".into())) };
                 if let Err(e) = f.write_all(&b) {
-                    break Err(format!("couldn't write the download: {e}"));
+                    break Err(Fail::Fatal(format!("Couldn't write the download: {e}")));
                 }
                 done += b.len() as u64;
                 got += b.len() as u64;
+                if done > job.size {
+                    // More than the pinned size: not our file.
+                    drop(file.take());
+                    let _ = fs::remove_file(part);
+                    break Err(Fail::Restart("the server sent more than the model's size".into()));
+                }
                 let el = last_tick.elapsed();
                 if el >= opts.tick {
                     let rate = (done.saturating_sub(tick_done)) as f64 / el.as_secs_f64().max(1e-3);
@@ -345,9 +400,9 @@ fn download_range(client: &reqwest::blocking::Client, job: &Job, part: &Path, ha
                 }
             }
             Ok(Msg::End) => break Ok(()),
-            Ok(Msg::Err(e)) => break Err(e),
+            Ok(Msg::Err(e)) => break Err(Fail::Retry(e)),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break Err("the connection dropped".into()),
+            Err(RecvTimeoutError::Disconnected) => break Err(Fail::Retry("the connection dropped".into())),
         }
     };
     // Let the reader go (it exits on its next read, or when reqwest's own
@@ -545,6 +600,9 @@ mod unit {
     fn content_range() {
         assert_eq!(range_start("bytes 100-199/200"), Some(100));
         assert_eq!(range_start("bytes */200"), None);
+        assert_eq!(range_total("bytes 100-199/200"), Some(200));
+        assert_eq!(range_total("bytes */482423982"), Some(482423982));
+        assert_eq!(range_total("bytes 0-1/*"), None);
     }
 
     #[test]

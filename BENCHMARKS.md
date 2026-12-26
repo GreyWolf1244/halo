@@ -1,19 +1,212 @@
 # Halo benchmarks
 
+## v0.1.9 vs v0.1.8: speed on weak computers
+
+**Every number here is from GitHub's shared CI runners [runner], none from real hardware.** The "weak laptop" rows are a simulation on a Linux runner: the process is pinned to 2 CPUs (or 1) with `taskset`, capped at 3.5 GB of memory with no swap (a systemd scope; the A/B probe, which holds both versions' models in one process, gets 2 x 3.5 GB), and told it has 2 (or 1) cores and 4 GB (`HALO_CORES`, `HALO_RAM_MB`). Runner CPUs are fast per core, so a real low-end laptop will be slower in absolute terms; the before/after ratio is the useful part.
+
+- Probe: `halo-bench` (crates/halo-engine/src/bin/halo-bench.rs) in `.github/workflows/bench.yml`; the v0.1.8 path ("before") and the v0.1.9 path ("after") run in the same process from the same audio (40 LibriSpeech test-clean clips, 673 words), plus fresh-process first presses.
+- v0.1.9 picks its mode from the hardware check: the weak laptops come out **Low → Speed** (rule-based cleanup, no speaker ID at release, cleanup model never loaded); the 2-core/4-thread runners come out **Mid → Balanced** (LLM only inside a 1 s budget).
+- Accuracy guard: WER must stay within 0.5 points of bench/baseline.json (v0.1.8 path: 1.34 % Linux, 1.49 % Windows). Tachys on vs off must give identical text.
+- Runs: **51872079941** (commit fc3837b, the shipped engine code: Linux, Windows, weak 2-CPU) and 51864749000 (commit 2d2073d: weak 1-CPU; later commits only changed the cleanup model's threads on machines with 2+ physical cores and how Balanced waits on a background cleanup, none of which runs in Speed mode). Earlier A/B runs on the same branch: 51868587030 (1c45095). Runner speed varied a lot between runs (the weak 2-CPU v0.1.8 numbers differ ~2x between them), so compare columns within a table.
+
+### Weak laptop, 2 CPUs, 4 GB (Linux runner, simulated) [runner]
+
+Hardware seen: 2 logical / 2 physical CPUs (simulated: HALO_CORES + taskset pin + memory cap), 4096 MB RAM. v0.1.9 tier **low** → mode **speed**; speaker ID at release: False. Threads: v0.1.8 STT 2 / LLM 2; v0.1.9 STT 2 / LLM 2.
+Warm-up hardware check (v0.1.9): speech model 0.368x real time; LLM {"decode_ms_per_token": 62.61873885287357, "measured": false, "prompt_ms_per_token": 28.46306311494253}.
+
+| Measure (ms, P50 / P95) | v0.1.8 | v0.1.9 |
+|---|---|---|
+| First press after launch, release → text (3 fresh launches; median / max) | 3504 / 3822 | 1656 / 2241 |
+| Launch → all models ready (median) | 16478 | 15118 |
+| Release → text, 1 s pause before release (Tachys), 8 takes | 222 / 1449 | **35 / 489** |
+| Release → text, no pause (Tachys miss path) | 1160 / 2418 | **743 / 1287** |
+| Release → text, 1 s pause, Tachys off | — | 1162 / 1846 |
+| LLM forced on (4 takes), 1 s pause: v0.1.8 vs v0.1.9 Quality | 4036 / 6387 | 3770 / 5862 |
+| ... same, v0.1.9 in its own mode (speed) | — | **158 / 310** |
+| LLM forced on, no pause: v0.1.8 vs v0.1.9 Quality | 4846 / 8464 | 4752 / 6863 |
+| ... same, v0.1.9 in its own mode (speed) | — | **1040 / 1674** |
+| ... v0.1.9 speed: LLM fell back to rule text (budget) | — | 0/8 takes |
+| LLM stage when forced (v0.1.8 vs v0.1.9 Quality) | 0 / 5441 | 0 / 5565 |
+| Stage after release, no-pause takes: STT (Parakeet) | 1145 / 2509 | 797 / 1555 |
+| Stage after release, no-pause takes: Speaker ID | 418 / 810 | 0 / 0 |
+| Stage after release, no-pause takes: LLM cleanup | 0 / 0 | 0 / 0 |
+| Batch (40 clips): release path total | 1341 / 1819 | 891 / 1344 |
+| Batch: LLM ran on | 1/40 | 0/40 |
+| **WER, 40 LibriSpeech clips (673 words)** | 1.34 % | **0.89 %** |
+
+Tachys hits on paused takes: 8/8; Tachys on vs off identical text: True; with LLM forced (Quality): True. Accuracy guard: baseline 1.34 %, limit 1.84 %, v0.1.9 0.89 % → pass.
+
+Cleanup set, qwen2.5-1.5b-instruct-q4_k_m.gguf (48 dictation-style sentences; cleanup WER vs a hand-written good cleanup; LLM ran on the 37 the gate picked):
+
+| Variant | ms P50 / P95 | cleanup WER | budget fallbacks |
+|---|---|---|---|
+| Rule-based only (Speed) | 0 / 0 | 4.1 % | — |
+| v0.1.8 decoding | 2268 / 2958 | 4.1 % | — |
+| v0.1.9 decoding (Quality) | 2276 / 2945 | 4.1 % | — |
+| v0.1.9 Balanced (1 s budget) | 0 / 0 | 4.1 % | 37 |
+
+### Weak laptop, 1 CPU, 4 GB (Linux runner, simulated; run 51864749000) [runner]
+
+Hardware seen: 1 logical / 1 physical CPUs (simulated: HALO_CORES + taskset pin + memory cap), 4096 MB RAM. v0.1.9 tier **low** → mode **speed**; speaker ID at release: False. Threads: v0.1.8 STT 1 / LLM 2; v0.1.9 STT 1 / LLM 1.
+Warm-up hardware check (v0.1.9): speech model 0.203x real time; LLM {"decode_ms_per_token": 70.14855242114942, "measured": false, "prompt_ms_per_token": 31.88570564597701}.
+
+| Measure (ms, P50 / P95) | v0.1.8 | v0.1.9 |
+|---|---|---|
+| First press after launch, release → text (3 fresh launches; median / max) | 4723 / 4892 | 2163 / 2785 |
+| Launch → all models ready (median) | 19866 | 18033 |
+| Release → text, 1 s pause before release (Tachys), 6 takes | 232 / 1556 | **35 / 733** |
+| Release → text, no pause (Tachys miss path) | 1100 / 2666 | **777 / 1744** |
+| Release → text, 1 s pause, Tachys off | — | 1215 / 1610 |
+| LLM forced on (3 takes), 1 s pause: v0.1.8 vs v0.1.9 Quality | 63689 / 105948 | 3651 / 5611 |
+| ... same, v0.1.9 in its own mode (speed) | — | **236 / 384** |
+| LLM forced on, no pause: v0.1.8 vs v0.1.9 Quality | 63386 / 107032 | 4673 / 6541 |
+| ... same, v0.1.9 in its own mode (speed) | — | **1230 / 1353** |
+| ... v0.1.9 speed: LLM fell back to rule text (budget) | — | 0/6 takes |
+| LLM stage when forced (v0.1.8 vs v0.1.9 Quality) | 0 / 104846 | 0 / 3100 |
+| Stage after release, no-pause takes: STT (Parakeet) | 1084 / 2683 | 822 / 1779 |
+| Stage after release, no-pause takes: Speaker ID | 448 / 818 | 0 / 0 |
+| Stage after release, no-pause takes: LLM cleanup | 0 / 0 | 0 / 0 |
+| Batch (40 clips): release path total | 1339 / 1890 | 930 / 1402 |
+| Batch: LLM ran on | 1/40 | 0/40 |
+| **WER, 40 LibriSpeech clips (673 words)** | 1.19 % | **0.74 %** |
+
+Tachys hits on paused takes: 6/6; Tachys on vs off identical text: True; with LLM forced (Quality): True. Accuracy guard: baseline 1.34 %, limit 1.84 %, v0.1.9 0.74 % → pass.
+
+Cleanup set, qwen2.5-1.5b-instruct-q4_k_m.gguf (48 dictation-style sentences; cleanup WER vs a hand-written good cleanup; LLM ran on the 37 the gate picked):
+
+| Variant | ms P50 / P95 | cleanup WER | budget fallbacks |
+|---|---|---|---|
+| Rule-based only (Speed) | 0 / 0 | 4.1 % | — |
+| v0.1.8 decoding | 35120 / 51557 | 4.1 % | — |
+| v0.1.9 decoding (Quality) | 2276 / 2848 | 4.1 % | — |
+| v0.1.9 Balanced (1 s budget) | 0 / 0 | 4.1 % | 37 |
+
+### Linux runner (4 logical / 2 physical CPUs, 16 GB) [runner]
+
+Hardware seen: 4 logical / 2 physical CPUs, 15988 MB RAM. v0.1.9 tier **mid** → mode **balanced**; speaker ID at release: True. Threads: v0.1.8 STT 2 / LLM 2; v0.1.9 STT 2 / LLM 2.
+Warm-up hardware check (v0.1.9): speech model 0.067x real time; LLM {"decode_ms_per_token": 23.75644516919541, "measured": false, "prompt_ms_per_token": 10.798384167816094}.
+
+| Measure (ms, P50 / P95) | v0.1.8 | v0.1.9 |
+|---|---|---|
+| First press after launch, release → text (3 fresh launches; median / max) | 33 / 33 | 57 / 396 |
+| Launch → all models ready (median) | 6421 | 6279 |
+| Release → text, 1 s pause before release (Tachys), 12 takes | 23 / 39 | **28 / 38** |
+| Release → text, no pause (Tachys miss path) | 358 / 483 | **333 / 428** |
+| Release → text, 1 s pause, Tachys off | — | 379 / 441 |
+| LLM forced on (6 takes), 1 s pause: v0.1.8 vs v0.1.9 Quality | 543 / 1196 | 507 / 1286 |
+| ... same, v0.1.9 in its own mode (balanced) | — | **59 / 843** |
+| LLM forced on, no pause: v0.1.8 vs v0.1.9 Quality | 1336 / 2213 | 1375 / 2324 |
+| ... same, v0.1.9 in its own mode (balanced) | — | **271 / 493** |
+| ... v0.1.9 balanced: LLM fell back to rule text (budget) | — | 8/12 takes |
+| LLM stage when forced (v0.1.8 vs v0.1.9 Quality) | 0 / 1760 | 0 / 1845 |
+| Press after 30 s idle, no pause (single take) | 380 | 332 |
+| Stage after release, no-pause takes: STT (Parakeet) | 383 / 502 | 391 / 489 |
+| Stage after release, no-pause takes: Speaker ID | 132 / 199 | 121 / 196 |
+| Stage after release, no-pause takes: LLM cleanup | 0 / 0 | 0 / 0 |
+| Batch (40 clips): release path total | 335 / 488 | 334 / 464 |
+| Batch: LLM ran on | 1/40 | 1/40 |
+| **WER, 40 LibriSpeech clips (673 words)** | 1.34 % | **1.49 %** |
+
+Tachys hits on paused takes: 12/12; Tachys on vs off identical text: True; with LLM forced (Quality): True. Accuracy guard: baseline 1.34 %, limit 1.84 %, v0.1.9 1.49 % → pass.
+
+Cleanup set, qwen2.5-0.5b-instruct-q4_k_m.gguf (48 dictation-style sentences; cleanup WER vs a hand-written good cleanup; LLM ran on the 37 the gate picked):
+
+| Variant | ms P50 / P95 | cleanup WER | budget fallbacks |
+|---|---|---|---|
+| Rule-based only (Speed) | 0 / 0 | 4.1 % | — |
+| v0.1.8 decoding | 410 / 500 | 3.4 % | — |
+| v0.1.9 decoding (Quality) | 404 / 499 | 3.4 % | — |
+| v0.1.9 Balanced (1 s budget) | 414 / 506 | 3.4 % | 0 |
+
+Cleanup set, qwen2.5-1.5b-instruct-q4_k_m.gguf (48 dictation-style sentences; cleanup WER vs a hand-written good cleanup; LLM ran on the 37 the gate picked):
+
+| Variant | ms P50 / P95 | cleanup WER | budget fallbacks |
+|---|---|---|---|
+| Rule-based only (Speed) | 0 / 0 | 4.1 % | — |
+| v0.1.8 decoding | 754 / 959 | 4.1 % | — |
+| v0.1.9 decoding (Quality) | 786 / 991 | 4.1 % | — |
+| v0.1.9 Balanced (1 s budget) | 0 / 804 | 4.6 % | 29 |
+
+### Windows runner (4 logical / 2 physical CPUs, 16 GB) [runner]
+
+Hardware seen: 4 logical / 2 physical CPUs, 16378 MB RAM. v0.1.9 tier **mid** → mode **balanced**; speaker ID at release: True. Threads: v0.1.8 STT 2 / LLM 2; v0.1.9 STT 2 / LLM 2.
+Warm-up hardware check (v0.1.9): speech model 0.063x real time; LLM {"decode_ms_per_token": 18.713342620689655, "measured": false, "prompt_ms_per_token": 8.506064827586206}.
+
+| Measure (ms, P50 / P95) | v0.1.8 | v0.1.9 |
+|---|---|---|
+| First press after launch, release → text (3 fresh launches; median / max) | 22 / 34 | 37 / 39 |
+| Launch → all models ready (median) | 4910 | 4895 |
+| Release → text, 1 s pause before release (Tachys), 12 takes | 14 / 81 | **19 / 35** |
+| Release → text, no pause (Tachys miss path) | 335 / 692 | **327 / 677** |
+| Release → text, 1 s pause, Tachys off | — | 370 / 531 |
+| LLM forced on (6 takes), 1 s pause: v0.1.8 vs v0.1.9 Quality | 587 / 1224 | 552 / 1219 |
+| ... same, v0.1.9 in its own mode (balanced) | — | **528 / 729** |
+| LLM forced on, no pause: v0.1.8 vs v0.1.9 Quality | 1351 / 2560 | 1373 / 2243 |
+| ... same, v0.1.9 in its own mode (balanced) | — | **290 / 684** |
+| ... v0.1.9 balanced: LLM fell back to rule text (budget) | — | 7/12 takes |
+| LLM stage when forced (v0.1.8 vs v0.1.9 Quality) | 0 / 1108 | 0 / 1804 |
+| Press after 30 s idle, no pause (single take) | 397 | 370 |
+| Stage after release, no-pause takes: STT (Parakeet) | 392 / 689 | 369 / 581 |
+| Stage after release, no-pause takes: Speaker ID | 120 / 238 | 114 / 194 |
+| Stage after release, no-pause takes: LLM cleanup | 0 / 0 | 0 / 0 |
+| Batch (40 clips): release path total | 361 / 502 | 348 / 494 |
+| Batch: LLM ran on | 1/40 | 1/40 |
+| **WER, 40 LibriSpeech clips (673 words)** | 1.49 % | **1.34 %** |
+
+Tachys hits on paused takes: 12/12; Tachys on vs off identical text: True; with LLM forced (Quality): True. Accuracy guard: baseline 1.49 %, limit 1.99 %, v0.1.9 1.34 % → pass.
+
+Cleanup set, qwen2.5-0.5b-instruct-q4_k_m.gguf (48 dictation-style sentences; cleanup WER vs a hand-written good cleanup; LLM ran on the 37 the gate picked):
+
+| Variant | ms P50 / P95 | cleanup WER | budget fallbacks |
+|---|---|---|---|
+| Rule-based only (Speed) | 0 / 0 | 4.1 % | — |
+| v0.1.8 decoding | 438 / 532 | 3.7 % | — |
+| v0.1.9 decoding (Quality) | 442 / 535 | 3.7 % | — |
+| v0.1.9 Balanced (1 s budget) | 438 / 547 | 3.7 % | 0 |
+
+Cleanup set, qwen2.5-1.5b-instruct-q4_k_m.gguf (48 dictation-style sentences; cleanup WER vs a hand-written good cleanup; LLM ran on the 37 the gate picked):
+
+| Variant | ms P50 / P95 | cleanup WER | budget fallbacks |
+|---|---|---|---|
+| Rule-based only (Speed) | 0 / 0 | 4.1 % | — |
+| v0.1.8 decoding | 751 / 1020 | 3.2 % | — |
+| v0.1.9 decoding (Quality) | 737 / 971 | 3.2 % | — |
+| v0.1.9 Balanced (1 s budget) | 0 / 775 | 3.7 % | 29 |
+
+### Reading the v0.1.9 numbers
+
+- On the simulated weak laptops v0.1.9 is in Speed mode. 2 CPUs: release → text with no pause before release 1.16 s → 0.74 s P50 (P95 2.4 → 1.3 s), with a pause 0.22 s → 0.035 s, first press after launch 3.5 s → 1.7 s. 1 CPU: no pause 1.1 → 0.8 s, first press 4.7 → 2.2 s. Speaker ID no longer runs at release on 2-core machines (the live chip names the voice), which is most of the speech-stage gain.
+- "Cleanup takes ages": when cleanup ran on the 1-CPU simulation, v0.1.8 took **64 s P50** per take (its cleanup model always used at least 2 threads, so on one core they fought each other). v0.1.9 Quality takes 3.7 s there, and Speed (the auto choice) inserts the rule-based text at once (0.24 s with a pause before release, 1.2 s without).
+- Balanced on the 2c/4t runners: with the LLM forced on, release → text with no pause 1.34 s → 0.27-0.29 s P50, and with a pause 0.54-0.59 s → 0.06 s (Linux) / 0.53 s (Windows, where the model more often fits the 1 s budget and runs). When the estimate says it won't fit (8/12 and 7/12 forced takes), the rule-based text goes in at once; a background cleanup still running at release is only waited for if what's left fits the budget.
+- Rule-based cleanup now collapses stutters ("can you can you", "the, the"): its cleanup WER on the 48-sentence set is 4.1 %, level with the 1.5B model (4.1 %) and a little behind 0.5B (3.4-3.7 %). Cleanup WER is word-level; end punctuation is added later by the grammar pass.
+- LibriSpeech WER stayed inside the guard everywhere: Linux 1.34 → 1.49 % (+0.15), Windows 1.49 → 1.34 %, weak 2-CPU 1.34 → 0.89 %, weak 1-CPU 1.19 → 0.74 %. Tachys on vs off gave identical text in every run. LibriSpeech is clean read speech; this isn't evidence about messy real dictation.
+- Not changed: Parakeet's encoder was already int8 (since v0.1.0). Incremental encoding while the key is held was not attempted.
+- An earlier A/B (run 51864749000) had the cleanup model on every logical CPU; on the 2c/4t runners that made the first press after launch about 0.7 s slower (it contended with the speech model while loading), so v0.1.9 uses physical cores.
+
+### Not measured (v0.1.9)
+
+- Real hardware, including Daniel's laptop. The hardware tier thresholds come from runner timings.
+- Memory pressure beyond the cap (swap, other apps open), thermal throttling, slow disks (model load from a hard drive).
+- Insert time, and Windows microphone numbers (cpal crashes on the runner without an audio device).
+
+---
+
+## Earlier: v0.1.7 vs v0.1.6
+
 How fast v0.1.7 turns a dictation into text compared with v0.1.6, and whether it got less accurate doing it.
 
 **Every number here is from GitHub's shared CI runners, marked [runner]. None is from real hardware.** Runners are small (4 logical / 2 physical CPUs; the Linux one is an AMD EPYC 7763 slice) and noisy: the v0.1.6 path measured 1.6-1.9x slower in this run than in the first A/B run on the same code. Compare columns within one table, not across runs or against your own PC.
 
-## How it was measured
+### How it was measured
 
 - Probe: `halo-bench` (crates/halo-engine/src/bin/halo-bench.rs), run by `.github/workflows/bench.yml` on `windows-latest` and `ubuntu-22.04`. It drives the real engine (Parakeet TDT 0.6B v2 int8, ERes2Net speaker ID, Qwen 2.5 1.5B Q4_K_M cleanup, punctuation pass) from audio files, with the v0.1.6 path ("legacy") and the v0.1.7 path ("new") in the same process, and times each stage.
 - Audio: 40 LibriSpeech test-clean clips (673 words, bench/librispeech). "Takes" replay clips as a held key, with and without a 1 s pause before release (the pause is what lets Tachys finish early).
 - Accuracy guard: word error rate on the 40 clips against bench/baseline.json (v0.1.6's own WER, baseline run 51261262892). The run fails if v0.1.7 is more than 0.5 points worse.
 - Runs: baseline 51261262892 (v0.1.6 path only), first A/B 51262464950, results below from **51270352489** (commit 6a08465). Tables generated by mkbench.py from that run's bench-Windows / bench-Linux artifacts.
 
-## Results
+### Results
 
-### Windows runner [runner]
+#### Windows runner [runner]
 
 Threads: v0.1.6 STT 4 / LLM 4; v0.1.7 STT 2 / LLM 2 (4 logical, 2 physical CPUs).
 
@@ -59,7 +252,7 @@ llm threads 2 lookahead 10: p50 1130 p95 1429 ms, decode steps 45, drafted 335, 
 ```
 
 
-### Linux runner [runner]
+#### Linux runner [runner]
 
 Threads: v0.1.6 STT 4 / LLM 4; v0.1.7 STT 2 / LLM 2 (4 logical, 2 physical CPUs).
 
@@ -107,14 +300,14 @@ llm threads 2 lookahead 10: p50 863 p95 1074 ms, decode steps 45, drafted 335, a
 ```
 
 
-## Reading the numbers
+### Reading the numbers
 
 - The big win is Tachys: when you pause before letting go, the text is already done (about 20-40 ms P50 on both runners, versus 3-5 s for v0.1.6). Without a pause v0.1.7 still lands in about 1 s because the LLM gate skips cleanup on text that doesn't need it and STT and speaker ID run side by side.
 - The WER drop (4.9 -> 1.3 % Linux, 5.5 -> 1.5 % Windows) is mostly the gate: LibriSpeech references are verbatim, and v0.1.6 ran the LLM on every clip, which rewords. It is not evidence the app transcribes messy real speech better.
 - When the LLM does run, that stage is slower in v0.1.7 (2 threads instead of 4 so it can share the CPU): about 1.2 -> 1.5 s P50 for the 1.5B model on the cleanup set. With the LLM forced on (HALO_ALWAYS_LLM=1) a paused take is still about 0.3-1 s faster with Tachys than without, and 0.7 s (Windows) to 3 s (Linux) faster than v0.1.6, but only 6 takes were run, so treat those as rough.
 - Prompt-lookup decoding is off. In the grid a draft length of 4 is a little faster for the 1.5B model and slower for 0.5B; longer drafts are slower everywhere. Worth another look on real hardware.
 
-## Not measured
+### Not measured
 
 - Real hardware of any kind, and GPUs (Halo is CPU-only in v0.1.x).
 - Windows microphone numbers: the mic probe segfaults inside cpal when the Windows runner has no audio device (same in v0.1.6), so the Windows table has no mic row. Linux mic numbers come from a PulseAudio null source (silence), so they time device start-up and the linger, not a real mic.

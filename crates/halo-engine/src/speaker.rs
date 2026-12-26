@@ -56,6 +56,24 @@ impl SpeakerId {
         Ok(ext.compute(&stream))
     }
 
+    /// Embedding of one short window (Focus on my voice): any length from
+    /// halo_core::focus::MIN_JUDGE (0.6 s) up. None when shorter or not ready.
+    pub fn embed_window(&self, samples: &[f32]) -> Option<Vec<f32>> {
+        if samples.len() < halo_core::focus::MIN_JUDGE {
+            return None;
+        }
+        self.ensure_loaded().ok()?;
+        let g = self.ext.lock().ok()?;
+        let ext = g.as_ref()?;
+        let stream = ext.create_stream()?;
+        stream.accept_waveform(16_000, samples);
+        stream.input_finished();
+        if !ext.is_ready(&stream) {
+            return None;
+        }
+        ext.compute(&stream)
+    }
+
     /// Non-blocking variant for live identification while recording.
     pub fn try_embed(&self, samples: &[f32]) -> Option<Vec<f32>> {
         if samples.len() < 16_000 {

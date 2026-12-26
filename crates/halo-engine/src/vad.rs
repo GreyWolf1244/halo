@@ -44,6 +44,11 @@ pub struct VadTracker {
     seen16: usize,
     /// End (16 kHz sample index) of the last window Silero called voice.
     last_voice16: Option<usize>,
+    /// Everything fed to the detector (16 kHz), for "Focus on my voice".
+    all16: Vec<f32>,
+    /// Closed speech segments (16 kHz sample ranges), in order.
+    segs: Vec<(usize, usize)>,
+    flushed: bool,
 }
 
 impl VadTracker {
@@ -65,7 +70,7 @@ impl VadTracker {
         };
         let vad = VoiceActivityDetector::create(&cfg, 30.0).ok_or("Couldn't load the voice detector")?;
         let rs = if rate as usize == RATE { None } else { Some(LinearResampler::create(rate as i32, RATE as i32).ok_or("resampler")?) };
-        Ok(VadTracker { vad, rs, rate, pending: Vec::new(), seen16: 0, last_voice16: None })
+        Ok(VadTracker { vad, rs, rate, pending: Vec::new(), seen16: 0, last_voice16: None, all16: Vec::new(), segs: Vec::new(), flushed: false })
     }
 
     /// Feed newly recorded samples (at the mic rate). Returns true if a new
@@ -79,19 +84,45 @@ impl VadTracker {
         let mut off = 0;
         while self.pending.len() - off >= WINDOW {
             self.vad.accept_waveform(&self.pending[off..off + WINDOW]);
+            self.all16.extend_from_slice(&self.pending[off..off + WINDOW]);
             off += WINDOW;
             self.seen16 += WINDOW;
             if self.vad.detected() {
                 self.last_voice16 = Some(self.seen16);
                 voiced = true;
             }
-            // Segments queue up inside the detector; we only need the live flag.
-            while !self.vad.is_empty() {
-                self.vad.pop();
-            }
+            self.take_segments();
         }
         self.pending.drain(..off);
         voiced
+    }
+
+    fn take_segments(&mut self) {
+        while let Some(seg) = self.vad.front() {
+            let a = seg.start().max(0) as usize;
+            self.segs.push((a, a + seg.n().max(0) as usize));
+            self.vad.pop();
+        }
+    }
+
+    /// Closed speech segments so far (16 kHz sample ranges into `audio16`).
+    pub fn segments(&self) -> &[(usize, usize)] {
+        &self.segs
+    }
+
+    /// Everything the detector heard, at 16 kHz.
+    pub fn audio16(&self) -> &[f32] {
+        &self.all16
+    }
+
+    /// End of the take: close a segment that is still open. Call once, after
+    /// the last push (the detector takes no more audio afterwards).
+    pub fn flush(&mut self) {
+        if !self.flushed {
+            self.flushed = true;
+            self.vad.flush();
+            self.take_segments();
+        }
     }
 
     pub fn heard_voice(&self) -> bool {

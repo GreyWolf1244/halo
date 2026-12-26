@@ -377,7 +377,13 @@ pub fn speakers_list(st: State<'_, AppState>) -> Value {
         })
         .collect();
     let unknown: Vec<Value> = unknowns.iter().map(|u| json!({ "id": u.id, "count": u.count, "first_ts": u.first_ts, "last_ts": u.last_ts, "last_dictation": u.last_dictation })).collect();
-    json!({ "speakers": list, "unknown": unknown, "auto": st.settings.lock().unwrap().auto_speaker })
+    let set = st.settings.lock().unwrap();
+    let focus_on = match set.focus_voice.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => !speakers.is_empty(),
+    };
+    json!({ "speakers": list, "unknown": unknown, "auto": set.auto_speaker, "focus": { "on": focus_on, "level": set.focus_level, "dropped_secs": set.focus_dropped_secs, "enrolled": !speakers.is_empty() } })
 }
 
 #[tauri::command(rename_all = "snake_case")]

@@ -10,6 +10,7 @@
 //! - [`stats`]: totals, WPM, time saved, streaks and the charts' data.
 
 pub mod field;
+pub mod focus;
 pub mod stats;
 pub mod text;
 pub mod voice;

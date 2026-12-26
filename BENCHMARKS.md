@@ -1,6 +1,165 @@
 # Halo benchmarks
 
-## v0.1.9 vs v0.1.8: speed on weak computers
+## v0.2.0: Focus on my voice
+
+**Every number here is from GitHub's shared CI runners [runner], none from real hardware or real rooms.** Bystander speech is simulated by mixing LibriSpeech test-clean recordings (bench/mix, see its README): read speech, studio-clean, one bystander at a time. Real rooms (TV, echo, several people, a far-away mic) will be harder.
+
+- What 0.2.0 does: while the key is held, each closed speech segment is cut into 1.25-2.5 s windows and each window gets a speaker embedding (ERes2Net, the model Halo already uses for speaker ID). On release, windows that don't match the enrolled voice are dropped and the words the speech model put in them are masked out (word timestamps), so other people's sentences never reach your text. Short windows (under 0.6 s, a "yes" or "okay") are never judged on their own; they follow their neighbours. If nothing matches, the dominant voice is kept, so focus never empties a take. It's on when a voice is enrolled (Speakers > Focus on my voice: Relaxed 0.25 / Normal 0.33 / Strict 0.40 cosine).
+- Speed tier (2 or fewer logical CPUs): each window is scored on its middle 1 s only ("lite"), about a third less embedding work.
+- Probe: `halo-bench mix` (crates/halo-engine/src/bin/halo-bench.rs) in `.github/workflows/bench.yml`: 288 takes; v0.1.9 (no focus) and every setting decided from the same speech-model output. **Leak** = the bystander's words that ended up in the text, % of the bystander's words. **Target WER** = word error rate against the target speaker's own transcript (bystander words count as errors). **False drops** = target words v0.1.9 got right that focus removed. Then a few takes in real time through Tachys (focus on, enrolled profile): on vs off must give the same text.
+- Accuracy guards (all must pass): clean LibriSpeech WER (40 clips, the v0.1.9 probe) within +0.5 pt of bench/baseline.json; clean mixture takes no worse than v0.1.9 + 0.5 pt; Tachys on vs off identical text (main probe and focus takes).
+- Runs: **51989717770** (commit 60743be, the shipped engine: Linux, weak 2-CPU, weak 1-CPU) and 51981235987 (commit 47c147e: Windows; the full-speed path is unchanged since, only the Speed-tier lite scoring and the bench's lite column were added). Earlier: 51986017045 (78165b8, a rejected lite variant that scored every other window: half the work but 13 % leak, 17 % on interleaved takes). Runner speed varies a lot between runs, so compare columns within a table.
+
+### Headline (Normal, enrolled voice; identical on every runner because the decision is deterministic)
+
+| | v0.1.9 | v0.2.0 Normal | v0.2.0 Speed-tier lite |
+|---|---|---|---|
+| Bystander words leaked into the text (all 288 takes) | 52.3 % | **2.6 %** | 2.5 % |
+| ... bystander talks before/between/after you (interleaved) | 96.1 % | **0.3 %** | 0.6 % |
+| ... bystander talks over you at equal loudness (overlap+0) | 22.6 % | 2.2 % | 2.2 % |
+| Target WER (all takes) | 33.0 % | **16.3 %** | 17.2 % |
+| Target WER, clean takes (no bystander) | 2.02 % | 2.02 % | 2.02 % |
+| False drops (all takes) | — | 1.2 % | 2.5 % |
+| False drops, short words ("yes", "okay") quiet before the sentence / after a bystander | — | 0.35 % / 0.72 % | 0.35 % / 0.72 % |
+| False drops, talking over each other (overlap -5/0/+5 dB) | — | 4.5 / 5.3 / 2.7 % | 9.7 / 9.6 / 7.3 % |
+
+Without an enrolled voice (dominant-voice mode, which the app only uses when Focus is switched On by hand with no voice set up) leak drops 52 → 24 % but false drops are 7 %: enrolling is what makes Focus work, which is why Auto turns it on only once a voice is enrolled.
+
+### Release → text on weak laptops: v0.1.9 vs v0.2.0 (simulated, run 51989717770) [runner]
+
+Same process, same audio (40 LibriSpeech clips + 8 timed takes), v0.2.0 with Focus on (no profile: every window still gets embedded, the worst case for cost).
+
+| ms, P50 / P95 | 2 CPUs v0.1.9 | 2 CPUs v0.2.0 | 1 CPU v0.1.9 | 1 CPU v0.2.0 |
+|---|---|---|---|---|
+| 1 s pause before release (Tachys) | 25 / 334 | 28 / 299 | 35 / 492 | 38 / 514 |
+| No pause (Tachys miss path) | 740 / 1778 | 870 / 1852 | 670 / 1135 | 665 / 1164 |
+| Batch, 40 clips: release path total | 907 / 1370 | 1070 / 1540 | 771 / 1172 | 910 / 1358 |
+| WER, 40 LibriSpeech clips | 0.89 % | 0.89 % | 0.89 % | 0.89 % |
+
+Focus's embedding cost per take (mixtures, 2 CPUs): full 236 / 401 ms, lite 136 / 239 ms (P50 / P95), most of it spent while the key is still held. On 1 CPU v0.2.0 is level with v0.1.9. On 2 CPUs the no-pause P50 is ~130 ms slower in this run (P95 +4 %); the run before (51986017045, faster runner) had them level (374 vs 374 ms P50). Both runs: Tachys hits 8/8 (6/6 on 1 CPU), Tachys on vs off identical text, WER guard pass.
+
+### Per runner
+
+#### Linux: release → text, v0.1.9 vs v0.2.0 (ms, P50 / P95)
+
+Hardware seen: 4 logical / 2 physical CPUs, 15988 MB RAM; tier **mid** → mode **balanced**. v0.2.0 here runs Focus with no enrolled voice (dominant-voice mode).
+
+| Measure | v0.1.9 | v0.2.0 |
+|---|---|---|
+| First press after launch (3 fresh launches; median / max) | 413 / 504 | 262 / 494 |
+| 1 s pause before release (Tachys), 12 takes | 26 / 139 | 20 / 50 |
+| No pause (Tachys miss path) | 640 / 931 | 533 / 1034 |
+| Batch, 40 clips: release path total | 548 / 847 | 581 / 864 |
+| WER, 40 LibriSpeech clips (673 words) | 0.89 % | 0.89 % |
+
+Tachys hits on paused takes 12/12; Tachys on vs off identical: True. WER guard: baseline 1.34 %, limit 1.84 %, v0.2.0 0.89 % → pass.
+
+#### Linux: speaker mixtures (288 takes)
+
+| Take kind | v0.1.9 (no focus) | Relaxed | **Normal** | Strict | Normal, Speed-tier lite | No voice enrolled (dominant) |
+|---|---|---|---|---|---|---|
+| clean | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 |
+| interleaved | 96.1 / 53.3 / 0.0 | 2.8 / 2.6 / 0.0 | 0.3 / 1.3 / 0.0 | 0.0 / 1.1 / 0.0 | 0.6 / 1.4 / 0.0 | 30.9 / 18.3 / 11.9 |
+| overlap+0 | 22.6 / 43.0 / 0.0 | 5.5 / 35.3 / 2.5 | 2.2 / 37.1 / 5.3 | 2.2 / 37.1 / 5.3 | 2.2 / 39.9 / 9.6 | 18.0 / 47.6 / 14.7 |
+| overlap+5 | 20.2 / 28.7 / 0.0 | 7.2 / 23.2 / 2.0 | 6.3 / 23.7 / 2.7 | 4.4 / 26.3 / 6.6 | 5.5 / 26.8 / 7.3 | 12.7 / 28.5 / 5.5 |
+| overlap-5 | 28.2 / 57.0 / 0.0 | 5.2 / 51.5 / 3.0 | 3.6 / 52.0 / 4.5 | 3.6 / 52.4 / 5.2 | 3.3 / 54.4 / 9.7 | 25.7 / 64.0 / 22.7 |
+| short-after | 0.0 / 6.6 / 0.0 | 0.0 / 6.6 / 0.0 | 0.0 / 6.6 / 0.0 | 0.0 / 6.6 / 0.0 | 0.0 / 6.6 / 0.0 | 0.0 / 6.6 / 0.0 |
+| short-after-other | 94.2 / 63.5 / 0.0 | 2.5 / 7.6 / 0.7 | 0.6 / 7.0 / 0.7 | 0.0 / 7.0 / 0.7 | 0.8 / 7.0 / 0.7 | 30.7 / 25.8 / 12.6 |
+| short-alone | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 |
+| short-quiet | 0.0 / 4.4 / 0.0 | 0.0 / 4.4 / 0.0 | 0.0 / 4.4 / 0.3 | 0.0 / 4.9 / 0.9 | 0.0 / 4.4 / 0.3 | 0.0 / 4.4 / 0.0 |
+| **all** | 52.3 / 33.0 / 0.0 | 4.6 / 16.2 / 0.8 | 2.6 / 16.3 / 1.2 | 2.0 / 16.6 / 1.8 | 2.5 / 17.2 / 2.5 | 23.6 / 24.3 / 7.2 |
+
+Cells: leaked other-voice words % / target WER % / false drops % (target words v0.1.9 got right that focus removed). Gate cost (embedding pass, full / lite): 139 / 249 / 87 / 154 ms. Real-time takes through Tachys with the enrolled profile: release → text median 180 ms after a 1 s pause, 951 ms with no pause; Tachys on vs off mismatches: 0. Guard failures: none.
+
+#### Linux-weak2: release → text, v0.1.9 vs v0.2.0 (ms, P50 / P95)
+
+Hardware seen: 2 logical / 2 physical CPUs (simulated), 4096 MB RAM; tier **low** → mode **speed**. v0.2.0 here runs Focus with no enrolled voice (dominant-voice mode), Speed-tier lite scoring.
+
+| Measure | v0.1.9 | v0.2.0 |
+|---|---|---|
+| First press after launch (3 fresh launches; median / max) | 2452 / 2577 | 2999 / 3344 |
+| 1 s pause before release (Tachys), 8 takes | 25 / 334 | 28 / 299 |
+| No pause (Tachys miss path) | 740 / 1778 | 870 / 1852 |
+| Batch, 40 clips: release path total | 907 / 1370 | 1070 / 1540 |
+| WER, 40 LibriSpeech clips (673 words) | 0.89 % | 0.89 % |
+
+Tachys hits on paused takes 8/8; Tachys on vs off identical: True. WER guard: baseline 1.34 %, limit 1.84 %, v0.2.0 0.89 % → pass.
+
+#### Linux-weak2: speaker mixtures (288 takes)
+
+| Take kind | v0.1.9 (no focus) | Relaxed | **Normal** | Strict | Normal, Speed-tier lite | No voice enrolled (dominant) |
+|---|---|---|---|---|---|---|
+| clean | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 |
+| interleaved | 96.1 / 53.3 / 0.0 | 2.8 / 2.6 / 0.0 | 0.3 / 1.3 / 0.0 | 0.0 / 1.1 / 0.0 | 0.6 / 1.4 / 0.0 | 30.9 / 18.3 / 11.9 |
+| overlap+0 | 22.6 / 43.0 / 0.0 | 5.5 / 35.3 / 2.5 | 2.2 / 37.1 / 5.3 | 2.2 / 37.1 / 5.3 | 2.2 / 39.9 / 9.6 | 18.0 / 47.6 / 14.7 |
+| overlap+5 | 20.2 / 28.7 / 0.0 | 7.2 / 23.2 / 2.0 | 6.3 / 23.7 / 2.7 | 4.4 / 26.3 / 6.6 | 5.5 / 26.8 / 7.3 | 12.7 / 28.5 / 5.5 |
+| overlap-5 | 28.2 / 57.0 / 0.0 | 5.2 / 51.5 / 3.0 | 3.6 / 52.0 / 4.5 | 3.6 / 52.4 / 5.2 | 3.3 / 54.4 / 9.7 | 25.7 / 64.0 / 22.7 |
+| short-after | 0.0 / 6.6 / 0.0 | 0.0 / 6.6 / 0.0 | 0.0 / 6.6 / 0.0 | 0.0 / 6.6 / 0.0 | 0.0 / 6.6 / 0.0 | 0.0 / 6.6 / 0.0 |
+| short-after-other | 94.2 / 63.5 / 0.0 | 2.5 / 7.6 / 0.7 | 0.6 / 7.0 / 0.7 | 0.0 / 7.0 / 0.7 | 0.8 / 7.0 / 0.7 | 30.7 / 25.8 / 12.6 |
+| short-alone | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 |
+| short-quiet | 0.0 / 4.4 / 0.0 | 0.0 / 4.4 / 0.0 | 0.0 / 4.4 / 0.3 | 0.0 / 4.9 / 0.9 | 0.0 / 4.4 / 0.3 | 0.0 / 4.4 / 0.0 |
+| **all** | 52.3 / 33.0 / 0.0 | 4.6 / 16.2 / 0.8 | 2.6 / 16.3 / 1.2 | 2.0 / 16.6 / 1.8 | 2.5 / 17.2 / 2.5 | 23.6 / 24.3 / 7.2 |
+
+Cells: leaked other-voice words % / target WER % / false drops % (target words v0.1.9 got right that focus removed). Gate cost (embedding pass, full / lite): 236 / 401 / 136 / 238 ms. Real-time takes through Tachys with the enrolled profile: release → text median 1265 ms after a 1 s pause, 2116 ms with no pause; Tachys on vs off mismatches: 0. Guard failures: none.
+
+#### Linux-weak1: release → text, v0.1.9 vs v0.2.0 (ms, P50 / P95)
+
+Hardware seen: 1 logical / 1 physical CPUs (simulated), 4096 MB RAM; tier **low** → mode **speed**. v0.2.0 here runs Focus with no enrolled voice (dominant-voice mode), Speed-tier lite scoring.
+
+| Measure | v0.1.9 | v0.2.0 |
+|---|---|---|
+| First press after launch (3 fresh launches; median / max) | 1407 / 1483 | 1466 / 1510 |
+| 1 s pause before release (Tachys), 6 takes | 35 / 492 | 38 / 514 |
+| No pause (Tachys miss path) | 670 / 1135 | 665 / 1164 |
+| Batch, 40 clips: release path total | 771 / 1172 | 910 / 1358 |
+| WER, 40 LibriSpeech clips (673 words) | 0.89 % | 0.89 % |
+
+Tachys hits on paused takes 6/6; Tachys on vs off identical: True. WER guard: baseline 1.34 %, limit 1.84 %, v0.2.0 0.89 % → pass.
+
+#### Windows: release → text, v0.1.9 vs v0.2.0 (ms, P50 / P95)
+
+Hardware seen: 4 logical / 2 physical CPUs, 16378 MB RAM; tier **mid** → mode **balanced**. v0.2.0 here runs Focus with no enrolled voice (dominant-voice mode).
+
+| Measure | v0.1.9 | v0.2.0 |
+|---|---|---|
+| First press after launch (3 fresh launches; median / max) | 846 / 1624 | 751 / 1107 |
+| 1 s pause before release (Tachys), 12 takes | 32 / 526 | 27 / 426 |
+| No pause (Tachys miss path) | 812 / 995 | 702 / 1381 |
+| Batch, 40 clips: release path total | 666 / 914 | 655 / 971 |
+| WER, 40 LibriSpeech clips (673 words) | 0.74 % | 0.74 % |
+
+Tachys hits on paused takes 12/12; Tachys on vs off identical: True. WER guard: baseline 1.49 %, limit 1.99 %, v0.2.0 0.74 % → pass.
+
+#### Windows: speaker mixtures (288 takes)
+
+| Take kind | v0.1.9 (no focus) | Relaxed | **Normal** | Strict | No voice enrolled (dominant) |
+|---|---|---|---|---|---|
+| clean | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 | 0.0 / 2.0 / 0.0 |
+| interleaved | 96.1 / 53.3 / 0.0 | 2.8 / 2.6 / 0.0 | 0.3 / 1.3 / 0.0 | 0.0 / 1.1 / 0.0 | 30.9 / 18.3 / 11.9 |
+| overlap+0 | 24.3 / 43.0 / 0.0 | 5.8 / 34.9 / 2.2 | 2.8 / 36.8 / 5.8 | 2.8 / 36.8 / 5.8 | 18.5 / 47.6 / 14.5 |
+| overlap+5 | 20.7 / 28.9 / 0.0 | 7.7 / 24.1 / 2.1 | 6.6 / 24.3 / 2.8 | 4.7 / 26.6 / 6.4 | 13.3 / 29.4 / 5.5 |
+| overlap-5 | 30.7 / 56.8 / 0.0 | 6.1 / 50.7 / 2.9 | 3.3 / 51.6 / 5.2 | 3.3 / 52.0 / 5.9 | 28.2 / 64.0 / 23.2 |
+| short-after | 0.0 / 6.1 / 0.0 | 0.0 / 6.1 / 0.0 | 0.0 / 6.1 / 0.0 | 0.0 / 6.1 / 0.0 | 0.0 / 6.1 / 0.0 |
+| short-after-other | 94.5 / 63.7 / 0.0 | 2.5 / 7.3 / 0.5 | 0.6 / 6.6 / 0.5 | 0.0 / 6.6 / 0.5 | 30.7 / 25.8 / 12.4 |
+| short-alone | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 | 0.0 / 51.1 / 0.0 |
+| short-quiet | 0.0 / 4.6 / 0.0 | 0.0 / 4.6 / 0.0 | 0.0 / 4.6 / 0.3 | 0.0 / 5.1 / 0.9 | 0.0 / 4.6 / 0.0 |
+| **all** | 53.3 / 33.0 / 0.0 | 5.0 / 16.1 / 0.7 | 2.7 / 16.2 / 1.3 | 2.1 / 16.5 / 1.8 | 24.3 / 24.4 / 7.2 |
+
+Cells: leaked other-voice words % / target WER % / false drops % (target words v0.1.9 got right that focus removed). Gate cost (embedding pass, full / lite): 0 / 0 / — ms. Real-time takes through Tachys with the enrolled profile: release → text median 142 ms after a 1 s pause, 972 ms with no pause; Tachys on vs off mismatches: 0. Guard failures: none.
+
+### Reading the v0.2.0 numbers
+
+- The mixtures use read audiobook speech mixed digitally. Overlap takes are hard for the speech model itself (target WER 24-57 % even before focus): focus removes the bystander's words but can't recover the target words the speech model never heard.
+- "Real-time takes" on 2-CPU runners can take over a second even on a Tachys hit: mixture takes are long (8-15 s) and the speculative pass is still running at release.
+- Focus never empties a take: when nothing matches the enrolled voice it keeps the dominant voice.
+
+### Not measured (v0.2.0)
+
+- Real rooms, real microphones, real laptops; more than one bystander at once; TV/music.
+- The enrollment flow and the Speakers page setting in the running app (CI only checks the app builds, starts and types; no dictation with a second voice).
+- Profile adaptation over many takes (it only adapts from windows scoring >= the adapt threshold).
+
+## Earlier: v0.1.9 vs v0.1.8, speed on weak computers
 
 **Every number here is from GitHub's shared CI runners [runner], none from real hardware.** The "weak laptop" rows are a simulation on a Linux runner: the process is pinned to 2 CPUs (or 1) with `taskset`, capped at 3.5 GB of memory with no swap (a systemd scope; the A/B probe, which holds both versions' models in one process, gets 2 x 3.5 GB), and told it has 2 (or 1) cores and 4 GB (`HALO_CORES`, `HALO_RAM_MB`). Runner CPUs are fast per core, so a real low-end laptop will be slower in absolute terms; the before/after ratio is the useful part.
 

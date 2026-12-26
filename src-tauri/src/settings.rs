@@ -63,6 +63,12 @@ pub struct Settings {
     pub hw_tier: String,
     pub hw_sig: String,
     pub auto_speaker: bool,
+    /// "Focus on my voice" (v0.2.0): "auto" (on when a voice is enrolled) | "on" | "off".
+    pub focus_voice: String,
+    /// "relaxed" | "normal" | "strict".
+    pub focus_level: String,
+    /// Seconds of other voices left out so far (Speakers page line).
+    pub focus_dropped_secs: f64,
     pub onboarded: bool,
     pub user_name: String,
     pub paused: bool,
@@ -117,6 +123,9 @@ impl Default for Settings {
             hw_tier: String::new(),
             hw_sig: String::new(),
             auto_speaker: true,
+            focus_voice: "auto".into(),
+            focus_level: "normal".into(),
+            focus_dropped_secs: 0.0,
             onboarded: false,
             user_name: String::new(),
             paused: false,

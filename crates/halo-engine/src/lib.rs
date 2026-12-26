@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod core;
+pub mod focus;
 pub mod hw;
 pub mod llm;
 pub mod speaker;

@@ -8,6 +8,10 @@ use std::time::Instant;
 #[derive(Debug, Clone, Default)]
 pub struct Heard {
     pub raw: String,
+    /// The speech model's tokens and their start times (s), for masking
+    /// other voices out (halo_core::focus::mask).
+    pub tokens: Vec<String>,
+    pub times: Vec<f32>,
     pub embedding: Option<Vec<f32>>,
     pub stt_ms: f64,
     pub speaker_ms: f64,
@@ -24,7 +28,7 @@ pub fn hear(stt: &Stt, spk: Option<&SpeakerId>, samples: &[f32], parallel: bool)
     };
     let transcribe = || {
         let t = Instant::now();
-        let r = stt.transcribe(samples);
+        let r = stt.transcribe_timed(samples);
         (r, t.elapsed().as_secs_f64() * 1000.0)
     };
     let ((raw, stt_ms), (embedding, speaker_ms)) = match (spk, parallel) {
@@ -39,5 +43,6 @@ pub fn hear(stt: &Stt, spk: Option<&SpeakerId>, samples: &[f32], parallel: bool)
         }
         (None, _) => (transcribe(), (None, 0.0)),
     };
-    Ok(Heard { raw: raw?, embedding, stt_ms, speaker_ms })
+    let t = raw?;
+    Ok(Heard { raw: t.text, tokens: t.tokens, times: t.times, embedding, stt_ms, speaker_ms })
 }

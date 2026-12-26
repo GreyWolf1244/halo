@@ -151,7 +151,7 @@ pub struct Llm {
     in_flight: Mutex<Option<String>>,
     /// The background cleanup `prefetch` started (memo key, cancel flag), so
     /// a release with different text can stop it instead of queueing behind it.
-    prefetch_cancel: Mutex<Option<(String, Arc<AtomicBool>)>>,
+    prefetch_cancel: Mutex<Option<(String, Arc<AtomicBool>, std::time::Instant)>>,
 }
 
 #[derive(Deserialize)]
@@ -365,7 +365,7 @@ impl Llm {
         {
             let key = Self::memo_key(r);
             let mut g = self.prefetch_cancel.lock().unwrap();
-            if let Some((k, flag)) = g.as_ref() {
+            if let Some((k, flag, _)) = g.as_ref() {
                 if *k != key {
                     flag.store(true, Ordering::SeqCst);
                     *g = None;
@@ -382,10 +382,27 @@ impl Llm {
         // The speculative pass may already be cleaning up this very text:
         // then waiting (up to the budget) for its answer beats skipping.
         let running = self.in_flight.lock().unwrap().as_deref() == Some(Self::memo_key(r).as_str());
-        if !running {
-            if let Some(est) = self.estimate_ms(r) {
-                if est > budget.as_secs_f64() * 1000.0 {
+        let budget_ms = budget.as_secs_f64() * 1000.0;
+        if let Some(est) = self.estimate_ms(r) {
+            if !running {
+                if est > budget_ms {
                     return Within::Skipped { estimate_ms: est };
+                }
+            } else {
+                // Running already (the speculative pass's prefetch): wait only
+                // if what's left of it is predicted to fit the budget; else put
+                // the rule-based text in now and free the CPU.
+                let key = Self::memo_key(r);
+                let mut g = self.prefetch_cancel.lock().unwrap();
+                if let Some((k, flag, t0)) = g.as_ref() {
+                    if *k == key {
+                        let left = est - t0.elapsed().as_secs_f64() * 1000.0;
+                        if left > budget_ms {
+                            flag.store(true, Ordering::SeqCst);
+                            *g = None;
+                            return Within::Skipped { estimate_ms: left };
+                        }
+                    }
                 }
             }
         }
@@ -423,13 +440,13 @@ impl Llm {
         let flag = Arc::new(AtomicBool::new(false));
         {
             let mut g = self.prefetch_cancel.lock().unwrap();
-            if let Some((k, old)) = g.as_ref() {
+            if let Some((k, old, _)) = g.as_ref() {
                 if *k == key {
                     return; // already running for this text
                 }
                 old.store(true, Ordering::SeqCst); // newer text replaces it
             }
-            *g = Some((key, flag.clone()));
+            *g = Some((key, flag.clone(), std::time::Instant::now()));
         }
         let (text_, app, vocab, fixes, style) = (r.text.to_string(), r.app.to_string(), r.vocab.to_vec(), r.fixes.to_vec(), r.style);
         let me = self.clone();
@@ -437,7 +454,7 @@ impl Llm {
             let req = Request { text: &text_, style, app: &app, vocab: &vocab, fixes: &fixes };
             let _ = me.cleanup_with(&req, &flag);
             let mut g = me.prefetch_cancel.lock().unwrap();
-            if g.as_ref().map(|(_, f)| Arc::ptr_eq(f, &flag)).unwrap_or(false) {
+            if g.as_ref().map(|(_, f, _)| Arc::ptr_eq(f, &flag)).unwrap_or(false) {
                 *g = None;
             }
         });

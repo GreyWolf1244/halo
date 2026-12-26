@@ -301,7 +301,7 @@ fn make_eng(a: &Args, path: PathKind) -> Eng {
         }
         PathKind::New => {
             e.spk_release = false;
-            e.focus = Some(FocusCfg { spk: e.spk.clone(), profiles: vec![], sens: Sensitivity::Normal });
+            e.focus = Some(FocusCfg { spk: e.spk.clone(), profiles: vec![], sens: Sensitivity::Normal, lite: hw::detect().low_core() });
         }
     }
     e
@@ -982,11 +982,12 @@ fn mix_main(a: &Args) {
         profiles.insert(s.clone(), halo_core::voice::centroid(&embs).expect("enrollment"));
     }
     eprintln!("[mix] {} takes, {} enrolled voices", takes.len(), profiles.len());
-    const VARIANTS: [&str; 5] = ["v0.1.9", "relaxed", "normal", "strict", "no_profile"];
+    const VARIANTS: [&str; 6] = ["v0.1.9", "relaxed", "normal", "strict", "no_profile", "normal_lite"];
     // per (kind, variant): errors, ref words, leaked, other words, false drops, v0.1.9 hits
     let mut agg: std::collections::BTreeMap<(String, &str), [usize; 6]> = Default::default();
     let mut per = vec![];
     let mut gate_ms = vec![];
+    let mut gate_ms_lite = vec![];
     let mut stt_ms = vec![];
     for t in &takes {
         let mut tr = vad::VadTracker::new(&vadm, 16_000).unwrap();
@@ -999,16 +1000,28 @@ fn mix_main(a: &Args) {
         let r = norm_words(&t.refr);
         let (_, _, base_hits) = align_words(&r, &norm_words(&h.raw));
         let mut row = json!({ "id": t.id, "kind": t.kind, "v0.1.9": h.raw });
-        let fx = focus::Focus::new(FocusCfg { spk: e.spk.clone(), profiles: vec![], sens: Sensitivity::Normal });
+        let fx = focus::Focus::new(FocusCfg { spk: e.spk.clone(), profiles: vec![], sens: Sensitivity::Normal, lite: false });
+        // Speed tier (weak computers): half the embedding work, own cache.
+        let fx_lite = focus::Focus::new(FocusCfg { spk: e.spk.clone(), profiles: vec![], sens: Sensitivity::Normal, lite: true });
         for v in VARIANTS {
             let hyp = if v == "v0.1.9" {
                 h.raw.clone()
             } else {
                 let profs = if v == "no_profile" { vec![] } else { vec![profiles[&t.target].clone()] };
                 let tg = Instant::now();
-                let g = fx.gate_with(tr.audio16(), tr.segments(), &profs, Sensitivity::parse(if v == "no_profile" { "normal" } else { v }));
-                if v == "normal" {
+                let g = if v == "normal_lite" {
+                    fx_lite.gate_with(tr.audio16(), tr.segments(), &profs, Sensitivity::Normal)
+                } else {
+                    fx.gate_with(tr.audio16(), tr.segments(), &profs, Sensitivity::parse(if v == "no_profile" { "normal" } else { v }))
+                };
+                // The first gated variant pays for the embeddings (the rest reuse them).
+                if v == "relaxed" {
                     gate_ms.push(ms(tg));
+                }
+                if v == "normal_lite" {
+                    gate_ms_lite.push(ms(tg));
+                }
+                if v == "normal" {
                     row["windows"] = json!(g.windows.len());
                     row["dropped_s"] = json!((g.decision.dropped_secs * 100.0).round() / 100.0);
                     row["mode"] = json!(g.decision.mode);
@@ -1049,7 +1062,7 @@ fn mix_main(a: &Args) {
     let mut rt = vec![];
     let pick: Vec<&MixTake> = takes.iter().filter(|t| t.kind == "interleaved" || t.kind == "short-after-other").take(a.realtime).collect();
     for (i, t) in pick.iter().enumerate() {
-        e.focus = Some(FocusCfg { spk: e.spk.clone(), profiles: vec![profiles[&t.target].clone()], sens: Sensitivity::Normal });
+        e.focus = Some(FocusCfg { spk: e.spk.clone(), profiles: vec![profiles[&t.target].clone()], sens: Sensitivity::Normal, lite: hw::detect().low_core() });
         for quiet in [1.0f32, 0.0] {
             let on = take(&e, &vadm, &t.audio, quiet, 900 + i as u64, true, false);
             let off = take(&e, &vadm, &t.audio, quiet, 900 + i as u64, false, false);
@@ -1064,7 +1077,7 @@ fn mix_main(a: &Args) {
         fail.push(format!("focus: Tachys on vs off gave different text in {} takes", mism.len()));
     }
     let tot: serde_json::Map<String, Value> = totals.iter().map(|(v, x)| (v.to_string(), json!({ "target_wer_percent": round2(100.0 * x[0] as f64 / x[1].max(1) as f64), "leak_percent": round2(100.0 * x[2] as f64 / x[3].max(1) as f64), "false_drop_percent": round2(100.0 * x[4] as f64 / x[5].max(1) as f64) }))).collect();
-    let out = json!({ "label": a.label, "hw": hw::detect(), "takes": takes.len(), "by_kind": table, "all": tot, "gate_ms_normal": summary(&gate_ms), "stt_ms": summary(&stt_ms), "realtime": rt, "tachys_mismatches": mism, "fail": fail, "per_take": per });
+    let out = json!({ "label": a.label, "hw": hw::detect(), "takes": takes.len(), "by_kind": table, "all": tot, "gate_ms_normal": summary(&gate_ms), "gate_ms_lite": summary(&gate_ms_lite), "stt_ms": summary(&stt_ms), "realtime": rt, "tachys_mismatches": mism, "fail": fail, "per_take": per });
     std::fs::write(&a.out, serde_json::to_string_pretty(&out).unwrap()).unwrap();
     eprintln!("[mix] wrote {}", a.out.display());
     if !fail.is_empty() {

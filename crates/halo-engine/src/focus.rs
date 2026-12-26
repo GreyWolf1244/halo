@@ -22,6 +22,41 @@ pub struct FocusCfg {
     /// Enrolled voices (centroids). Empty: keep the dominant voice.
     pub profiles: Vec<Vec<f32>>,
     pub sens: Sensitivity,
+    /// Speed tier (weak computers): score every other window of a segment
+    /// (the rest follow their neighbours) and only the middle 1.25 s of each
+    /// scored window, about half the embedding work. Deterministic, so the
+    /// speculative pass and the release still decide alike.
+    pub lite: bool,
+}
+
+/// Audio embedded per scored window in lite mode.
+pub const LITE_SPAN: usize = 20_000;
+
+/// The windows to embed and the audio range for each (lite: every other
+/// window of a segment, middle LITE_SPAN samples). Windows left out are
+/// cached with no embedding, so they follow their neighbours.
+fn plan(lite: bool, wins: &[(usize, usize)]) -> Vec<((usize, usize), Option<(usize, usize)>)> {
+    let mut out = Vec::with_capacity(wins.len());
+    let mut idx = 0usize;
+    let mut prev_end = usize::MAX;
+    for &w in wins {
+        idx = if w.0 == prev_end { idx + 1 } else { 0 };
+        prev_end = w.1;
+        if !lite {
+            out.push((w, Some(w)));
+        } else if idx % 2 == 1 {
+            out.push((w, None));
+        } else {
+            let len = w.1.saturating_sub(w.0);
+            let r = if len > LITE_SPAN { let s = w.0 + (len - LITE_SPAN) / 2; (s, s + LITE_SPAN) } else { w };
+            out.push((w, Some(r)));
+        }
+    }
+    out
+}
+
+fn slice(audio16: &[f32], r: (usize, usize)) -> &[f32] {
+    &audio16[r.0.min(audio16.len())..r.1.min(audio16.len())]
 }
 
 /// The decision for one take, and the windows it is about.
@@ -54,15 +89,14 @@ fn rms(a: &[f32]) -> f32 {
     (a.iter().map(|x| x * x).sum::<f32>() / a.len() as f32).sqrt()
 }
 
-fn embed_into(spk: &SpeakerId, cache: &Mutex<Cache>, audio16: &[f32], wins: &[(usize, usize)]) -> usize {
+fn embed_into(spk: &SpeakerId, lite: bool, cache: &Mutex<Cache>, audio16: &[f32], wins: &[(usize, usize)]) -> usize {
     let mut n = 0;
-    for &w in wins {
+    for (w, r) in plan(lite, wins) {
         if cache.lock().unwrap().contains_key(&w) {
             continue;
         }
-        let a = &audio16[w.0.min(audio16.len())..w.1.min(audio16.len())];
-        let e = spk.embed_window(a);
-        cache.lock().unwrap().insert(w, (e, rms(a)));
+        let e = r.and_then(|r| spk.embed_window(slice(audio16, r)));
+        cache.lock().unwrap().insert(w, (e, rms(slice(audio16, w))));
         n += 1;
     }
     n
@@ -107,20 +141,20 @@ impl Focus {
 
     /// Windows of the closed segments that still need an embedding, with
     /// their audio (copied, so the caller can embed without holding locks).
-    pub fn todo(&self, audio16: &[f32], segs: &[(usize, usize)]) -> Vec<((usize, usize), Vec<f32>)> {
+    pub fn todo(&self, audio16: &[f32], segs: &[(usize, usize)]) -> Vec<((usize, usize), Option<Vec<f32>>, f32)> {
         let c = self.cache.lock().unwrap();
-        focus::windows(segs).into_iter().filter(|w| !c.contains_key(w)).map(|w| (w, audio16[w.0.min(audio16.len())..w.1.min(audio16.len())].to_vec())).collect()
+        plan(self.cfg.lite, &focus::windows(segs)).into_iter().filter(|(w, _)| !c.contains_key(w)).map(|(w, r)| (w, r.map(|r| slice(audio16, r).to_vec()), rms(slice(audio16, w)))).collect()
     }
 
     /// Embed windows found by `todo` (while the key is held).
-    pub fn embed_todo(&self, todo: Vec<((usize, usize), Vec<f32>)>) {
+    pub fn embed_todo(&self, todo: Vec<((usize, usize), Option<Vec<f32>>, f32)>) {
         if todo.is_empty() {
             return;
         }
         let t = Instant::now();
-        for (w, a) in todo {
-            let e = self.cfg.spk.embed_window(&a);
-            self.cache.lock().unwrap().insert(w, (e, rms(&a)));
+        for (w, a, energy) in todo {
+            let e = a.and_then(|a| self.cfg.spk.embed_window(&a));
+            self.cache.lock().unwrap().insert(w, (e, energy));
         }
         *self.hold_ms.lock().unwrap() += t.elapsed().as_secs_f64() * 1000.0;
     }
@@ -128,7 +162,7 @@ impl Focus {
     /// Decide now from `segs` (embedding any window still missing, inline).
     pub fn gate(&self, audio16: &[f32], segs: &[(usize, usize)]) -> Gate {
         let wins = focus::windows(segs);
-        embed_into(&self.cfg.spk, &self.cache, audio16, &wins);
+        embed_into(&self.cfg.spk, self.cfg.lite, &self.cache, audio16, &wins);
         decide(&self.cfg, &self.cache, wins)
     }
 
@@ -136,8 +170,8 @@ impl Focus {
     /// embeddings (halo-bench compares settings on the same take).
     pub fn gate_with(&self, audio16: &[f32], segs: &[(usize, usize)], profiles: &[Vec<f32>], sens: Sensitivity) -> Gate {
         let wins = focus::windows(segs);
-        embed_into(&self.cfg.spk, &self.cache, audio16, &wins);
-        let cfg = FocusCfg { spk: self.cfg.spk.clone(), profiles: profiles.to_vec(), sens };
+        embed_into(&self.cfg.spk, self.cfg.lite, &self.cache, audio16, &wins);
+        let cfg = FocusCfg { spk: self.cfg.spk.clone(), profiles: profiles.to_vec(), sens, lite: self.cfg.lite };
         decide(&cfg, &self.cache, wins)
     }
 
@@ -145,20 +179,16 @@ impl Focus {
     /// embed the rest on a thread (it runs beside the speech model).
     pub fn gate_at_release(&self, audio16: &[f32], segs: &[(usize, usize)]) -> Pending {
         let wins = focus::windows(segs);
-        let missing: Vec<(usize, usize)> = {
-            let c = self.cache.lock().unwrap();
-            wins.iter().filter(|w| !c.contains_key(w)).copied().collect()
-        };
-        if missing.is_empty() {
+        let audio: Vec<((usize, usize), Option<Vec<f32>>, f32)> = self.todo(audio16, segs);
+        if audio.is_empty() {
             return Pending::Ready(decide(&self.cfg, &self.cache, wins));
         }
-        let audio: Vec<((usize, usize), Vec<f32>)> = missing.iter().map(|w| (*w, audio16[w.0.min(audio16.len())..w.1.min(audio16.len())].to_vec())).collect();
         let (cfg, cache) = (self.cfg.clone(), self.cache.clone());
         let started = Instant::now();
         match std::thread::Builder::new().name("halo-focus".into()).spawn(move || {
-            for (w, a) in audio {
-                let e = cfg.spk.embed_window(&a);
-                cache.lock().unwrap().insert(w, (e, rms(&a)));
+            for (w, a, energy) in audio {
+                let e = a.and_then(|a| cfg.spk.embed_window(&a));
+                cache.lock().unwrap().insert(w, (e, energy));
             }
             decide(&cfg, &cache, wins)
         }) {
@@ -176,4 +206,25 @@ pub fn gate_offline(cfg: &FocusCfg, vad_model: &std::path::Path, audio16: &[f32]
     tr.flush();
     let f = Focus::new(cfg.clone());
     Some(f.gate(tr.audio16(), tr.segments()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan;
+
+    #[test]
+    fn lite_plan_scores_every_other_window_middle_span() {
+        // one 5 s segment (4 windows) then a separate 1 s segment
+        let wins = halo_core::focus::windows(&[(0, 80_000), (100_000, 116_000)]);
+        let full = plan(false, &wins);
+        assert!(full.iter().all(|(w, r)| Some(*w) == *r));
+        let lite = plan(true, &wins);
+        let scored: Vec<bool> = lite.iter().map(|(_, r)| r.is_some()).collect();
+        assert_eq!(scored, vec![true, false, true, false, true]);
+        for (w, r) in &lite {
+            if let Some(r) = r {
+                assert!(r.0 >= w.0 && r.1 <= w.1 && r.1 - r.0 <= super::LITE_SPAN);
+            }
+        }
+    }
 }

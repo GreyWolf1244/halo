@@ -281,7 +281,7 @@ fn focus_cfg(st: &AppState, settings: &crate::settings::Settings) -> Option<(Foc
     if !on {
         return None;
     }
-    let cfg = FocusCfg { spk: st.spk.clone(), profiles: speakers.iter().map(|s| s.centroid.clone()).collect(), sens: halo_core::focus::Sensitivity::parse(&settings.focus_level) };
+    let cfg = FocusCfg { spk: st.spk.clone(), profiles: speakers.iter().map(|s| s.centroid.clone()).collect(), sens: halo_core::focus::Sensitivity::parse(&settings.focus_level), lite: halo_engine::hw::detect().low_core() };
     Some((cfg, speakers.iter().map(|s| s.id).collect()))
 }
 

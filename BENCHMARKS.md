@@ -1,5 +1,95 @@
 # Halo benchmarks
 
+## v0.2.2: release → text in the field, end to end
+
+**Every number here is from GitHub's shared CI runners [runner], none from real laptops or real rooms.** The weak laptops are simulated on Linux runners (CPU and memory limits).
+
+- What 0.2.2 does: while the key is held, a long take is cut into chunks in the middle of pauses and the speech model transcribes each finished chunk right away (a chunk being transcribed is waited for, never transcribed twice), so at release only the last few seconds are left. Text goes in with a faster typing path, and long text is pasted (the clipboard is put back afterwards). Search boxes, terminals and Google Docs keep their v0.2.1 handling. On the Speed tier the live preview runs less often (3 s every 2 s) so it doesn't hold the speech model when you let go.
+- Probe: `halo-bench e2e` (crates/halo-engine/src/bench_e2e.rs) in `.github/workflows/bench.yml`, app defaults (Auto tier, Focus on with an enrolled voice, cleanup Auto). 8 enrolled LibriSpeech speakers × takes of about 3 / 8 / 15 / 30 s × with and without a 1 s pause before release = 64 takes, played in real time with the live preview, Tachys and Focus running. The clock runs from key release until the whole text is visible in a real text field (a GTK TextView on Xvfb + xfwm4 on Linux, a Win32 EDIT control on Windows).
+- Runs: v0.2.1 = run 52066077814 (commit 3c12113: the bench on the v0.2.1 engine and v0.2.1 insert); v0.2.2 = run 52076491890 (commit dbfc3dd, the shipped engine). Runner speed varies between runs, so read each row as before/after on the same kind of runner, not as one machine against another.
+
+### Headline: release → text in the field (ms)
+
+| Machine [runner] | v0.2.1 P50 / P80 / P95 | v0.2.2 P50 / P80 / P95 | v0.2.2 takes under 1.5 s | P80 < 1500 ms |
+|---|---|---|---|---|
+| Linux | 1120 / 2610 / 3476 | **326 / 740 / 1149** | 98 % | yes |
+| Windows | 1291 / 3091 / 3918 | **356 / 1075 / 1476** | 95 % | yes |
+| Weak laptop, 2 CPUs (simulated) | 2129 / 4981 / 7935 | **556 / 839 / 1216** | 95 % | yes |
+| Weak laptop, 1 CPU (simulated, report only) | 2003 / 4857 / 8013 | **342 / 665 / 974** | 100 % | yes |
+
+### Accuracy guards (run 52076491890, all passed)
+
+- Clean LibriSpeech WER (40 clips): Linux 1.49 %, Windows 1.34 %, weak 2-CPU 1.34 %, weak 1-CPU 1.34 % (limit: bench/baseline.json + 0.5 pt).
+- Tachys on vs off: identical text on every checked take.
+- Short words ("yes", "okay") wrongly dropped by Focus: 0.35 % quiet before the sentence; 0.18 % (0.54 % on weak 2-CPU) after a bystander.
+- Focus leak (bystander words in the text, all 288 mixture takes, Normal): Linux 2.93 % (v0.2.1: 2.65 %), Windows 2.87 % (2.98 %), weak 2-CPU 2.87 % (2.43 %). Two v0.2.2 runs agree within 0.05 pt per runner (Linux 2.98 / 2.93, weak 2-CPU 2.82 / 2.87, Windows 2.87 / 2.87). The speech model now hears long mixture takes in chunks, which moves a few word boundaries, so up to about 0.4 pt of this may be real rather than runner noise.
+
+### Per runner
+#### Linux: where the time goes (ms, P50 / P80 / P95; 4 logical / 2 physical CPUs, 16 GB)
+
+| stage | v0.2.1 | v0.2.2 |
+|---|---|---|
+| Release → text in the field | 1120 / 2610 / 3476 | 326 / 740 / 1149 |
+| Waiting on the speech model already running at release | 0 / 922 / 2847 | 0 / 0 / 578 |
+| Speech model at release | 0 / 1603 / 3111 | 0 / 613 / 1111 |
+| Putting the text in (typing / paste until it is all visible) | 110 / 177 / 271 | 16 / 22 / 30 |
+| 8 s takes: total | 980 / 1343 / 1728 | 188 / 755 / 1182 |
+| 15 s takes: total | 1584 / 1896 / 2446 | 386 / 805 / 940 |
+| 30 s takes: total | 3086 / 3507 / 3789 | 316 / 735 / 1620 |
+| Takes without a pause before release: total | 1734 / 3064 / 3581 | 626 / 879 / 1318 |
+
+#### Windows: where the time goes (ms, P50 / P80 / P95; 4 logical / 2 physical CPUs, 16 GB)
+
+| stage | v0.2.1 | v0.2.2 |
+|---|---|---|
+| Release → text in the field | 1291 / 3091 / 3918 | 356 / 1075 / 1476 |
+| Waiting on the speech model already running at release | 0 / 1159 / 2898 | 0 / 0 / 670 |
+| Speech model at release | 0 / 1533 / 3262 | 0 / 955 / 1447 |
+| Putting the text in (typing / paste until it is all visible) | 98 / 529 / 550 | 26 / 57 / 95 |
+| 8 s takes: total | 990 / 1292 / 1777 | 228 / 1071 / 1332 |
+| 15 s takes: total | 1873 / 2406 / 2770 | 440 / 1292 / 1606 |
+| 30 s takes: total | 3518 / 3920 / 4508 | 834 / 1143 / 1511 |
+| Takes without a pause before release: total | 1873 / 3489 / 4057 | 834 / 1336 / 1584 |
+
+#### Weak laptop, 2 CPUs (simulated): where the time goes (ms, P50 / P80 / P95; 2 CPUs, 4 GB, Linux runner)
+
+| stage | v0.2.1 | v0.2.2 |
+|---|---|---|
+| Release → text in the field | 2129 / 4981 / 7935 | 556 / 839 / 1216 |
+| Waiting on the speech model already running at release | 260 / 2254 / 5201 | 0 / 172 / 588 |
+| Speech model at release | 0 / 2175 / 5975 | 0 / 669 / 930 |
+| Putting the text in (typing / paste until it is all visible) | 113 / 180 / 272 | 22 / 45 / 67 |
+| 8 s takes: total | 1460 / 2115 / 2356 | 590 / 1012 / 1688 |
+| 15 s takes: total | 2536 / 3375 / 3695 | 593 / 850 / 1286 |
+| 30 s takes: total | 5587 / 7987 / 8616 | 457 / 758 / 873 |
+| Takes without a pause before release: total | 2398 / 5324 / 8388 | 751 / 969 / 1578 |
+
+#### Weak laptop, 1 CPU (simulated, report only): where the time goes (ms, P50 / P80 / P95; 1 CPU, 4 GB, Linux runner)
+
+| stage | v0.2.1 | v0.2.2 |
+|---|---|---|
+| Release → text in the field | 2003 / 4857 / 8013 | 342 / 665 / 974 |
+| Waiting on the speech model already running at release | 186 / 2229 / 5269 | 0 / 0 / 523 |
+| Speech model at release | 0 / 2248 / 5974 | 0 / 596 / 820 |
+| Putting the text in (typing / paste until it is all visible) | 115 / 201 / 321 | 16 / 17 / 19 |
+| 8 s takes: total | 1668 / 1961 / 2379 | 367 / 800 / 1127 |
+| 15 s takes: total | 2576 / 3346 / 4083 | 399 / 723 / 978 |
+| 30 s takes: total | 5895 / 8054 / 8728 | 267 / 546 / 686 |
+| Takes without a pause before release: total | 2527 / 5345 / 8600 | 608 / 770 / 998 |
+
+### Reading the v0.2.2 numbers
+
+- Before, nearly all of the wait was the speech model: either waiting for a whole-take pass that was still running at release, or a full pass after release. Now most of a long take is already transcribed when you let go, so a 30 s take is no slower than an 8 s one.
+- Putting the text in dropped from about 110-530 ms to about 15-60 ms (P50-P80).
+- Cleanup and Focus measured 0 ms at release up to P95 on every runner with these defaults (Focus embeds its windows while the key is held; the AI cleanup ran on 8 of 64 takes on Linux and Windows and on none on the weak runners).
+- The weak 1-CPU runner happened to be faster than the weak 2-CPU one in this run; it's report only.
+
+### Not measured (v0.2.2)
+
+- Real laptops, real microphones, real rooms; macOS.
+- Real apps beyond one GTK and one Win32 text field (browsers, Electron apps, Google Docs, terminals): CI checks they still get the v0.2.1 insert path, not their timing.
+- Clipboard restore across clipboard managers; very long takes (over 30 s); dictating while the computer is busy with something else.
+
 ## v0.2.0: Focus on my voice
 
 **Every number here is from GitHub's shared CI runners [runner], none from real hardware or real rooms.** Bystander speech is simulated by mixing LibriSpeech test-clean recordings (bench/mix, see its README): read speech, studio-clean, one bystander at a time. Real rooms (TV, echo, several people, a far-away mic) will be harder.

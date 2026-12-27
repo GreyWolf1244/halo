@@ -24,6 +24,21 @@ pub struct Stt {
     rtf: std::sync::atomic::AtomicU64,
     /// Real-time factor of the warm-up decode (first run, so pessimistic).
     warm_rtf: std::sync::atomic::AtomicU64,
+    /// v0.2.2: recent transcripts by exact audio (chunks transcribed while
+    /// the key is held are not transcribed again at release).
+    memo: Mutex<std::collections::VecDeque<(u64, usize, Timed)>>,
+}
+
+const MEMO: usize = 24;
+
+fn audio_key(samples: &[f32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    samples.len().hash(&mut h);
+    for x in samples {
+        x.to_bits().hash(&mut h);
+    }
+    h.finish()
 }
 
 /// v0.1.9: 0.1 s of silence each side (v0.1.7 used 0.3 s). Less audio for the
@@ -46,7 +61,7 @@ pub fn default_threads() -> i32 {
 impl Stt {
     /// `dir`: the extracted Parakeet folder (encoder/decoder/joiner.int8.onnx, tokens.txt).
     pub fn new(dir: &Path) -> Self {
-        Stt { dir: dir.to_path_buf(), rec: Mutex::new(None), threads: std::sync::atomic::AtomicI32::new(default_threads()), pad: std::sync::atomic::AtomicUsize::new(PAD), rtf: Default::default(), warm_rtf: Default::default() }
+        Stt { dir: dir.to_path_buf(), rec: Mutex::new(None), threads: std::sync::atomic::AtomicI32::new(default_threads()), pad: std::sync::atomic::AtomicUsize::new(PAD), rtf: Default::default(), warm_rtf: Default::default(), memo: Default::default() }
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -157,6 +172,33 @@ impl Stt {
             self.note_rtf(samples.len() as f64 / 16_000.0, t.elapsed().as_secs_f64());
         }
         r
+    }
+
+    /// `transcribe_timed`, remembered: the same audio again returns the same
+    /// transcript at once (the model is deterministic, so the text is the
+    /// same either way).
+    pub fn transcribe_memo(&self, samples: &[f32]) -> Result<Timed, String> {
+        let k = audio_key(samples);
+        if let Some((_, _, t)) = self.memo.lock().unwrap().iter().find(|(kk, n, _)| *kk == k && *n == samples.len()) {
+            return Ok(t.clone());
+        }
+        let t = self.transcribe_timed(samples)?;
+        let mut m = self.memo.lock().unwrap();
+        if m.len() >= MEMO {
+            m.pop_front();
+        }
+        m.push_back((k, samples.len(), t.clone()));
+        Ok(t)
+    }
+
+    /// Already transcribed (memo hit), without decoding.
+    pub fn memo_has(&self, samples: &[f32]) -> bool {
+        let k = audio_key(samples);
+        self.memo.lock().unwrap().iter().any(|(kk, n, _)| *kk == k && *n == samples.len())
+    }
+
+    pub fn clear_memo(&self) {
+        self.memo.lock().unwrap().clear();
     }
 
     fn decode_timed(&self, samples: &[f32]) -> Result<Timed, String> {

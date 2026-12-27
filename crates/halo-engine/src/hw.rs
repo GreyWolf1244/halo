@@ -201,6 +201,41 @@ impl Mode {
     }
 }
 
+/// v0.2.2: the whole wait after release that Balanced aims to stay under
+/// (key release -> text in the field), and what the insert step is given of it.
+pub const TARGET_WAIT_MS: u64 = 1500;
+pub const INSERT_RESERVE_MS: u64 = 250;
+
+/// How long the release may wait for LLM cleanup, `since_release` after the
+/// key came up (None: wait for it, Quality). v0.2.2: Balanced gets what is
+/// left of TARGET_WAIT_MS after the insert's share, at most its usual 1 s;
+/// with nothing left the rule-based text goes in at once.
+pub fn cleanup_budget(mode: Mode, since_release: std::time::Duration) -> Option<std::time::Duration> {
+    let b = mode.llm_budget_ms()?;
+    let left = TARGET_WAIT_MS.saturating_sub(INSERT_RESERVE_MS).saturating_sub(since_release.as_millis() as u64);
+    Some(std::time::Duration::from_millis(b.min(left)))
+}
+
+/// v0.2.2: the speech model hears a take in chunks of at least this many
+/// seconds, cut in the middle of pauses, and transcribes each chunk while
+/// the key is still held, so a long dictation released mid-flow only has its
+/// last chunk left (see tachys::Tachys::new). Shorter chunks leave less for
+/// the release but give the model less context, so slower machines cut
+/// shorter. HALO_CHUNK_SECS overrides it (0 = never cut, v0.2.1 behaviour).
+pub fn chunk_secs(tier: Tier) -> f32 {
+    if let Some(v) = std::env::var("HALO_CHUNK_SECS").ok().and_then(|v| v.parse::<f32>().ok()) {
+        return v.max(0.0);
+    }
+    match tier {
+        Tier::Low => CHUNK_LOW,
+        Tier::Mid => CHUNK_MID,
+        Tier::High => CHUNK_HIGH,
+    }
+}
+pub const CHUNK_LOW: f32 = 4.0;
+pub const CHUNK_MID: f32 = 5.0;
+pub const CHUNK_HIGH: f32 = 6.0;
+
 /// Live preview while the key is held: (seconds of audio decoded, pause between
 /// decodes in ms). On a weak machine a long preview decode could still be
 /// running when the key is released, and the release would wait for it.

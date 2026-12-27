@@ -273,6 +273,8 @@ struct Eng {
     spk_release: bool,
     partials: (f32, u64),
     focus: Option<FocusCfg>,
+    /// v0.2.2 chunked speech model (seconds; 0 = whole take).
+    chunk: f32,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -305,7 +307,7 @@ struct NewTake {
 fn make_eng(a: &Args, path: PathKind) -> Eng {
     let parakeet = a.models.join("parakeet-tdt-0.6b-v2-int8");
     let spk_path = a.models.join("3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx");
-    let mut e = Eng { stt: Arc::new(stt::Stt::new(&parakeet)), spk: Arc::new(speaker::SpeakerId::new(&spk_path)), llm: Arc::new(llm::Llm::new(a.llm.clone())), path, mode: hw::Mode::Quality, spk_release: true, partials: (12.0, 650), focus: None };
+    let mut e = Eng { stt: Arc::new(stt::Stt::new(&parakeet)), spk: Arc::new(speaker::SpeakerId::new(&spk_path)), llm: Arc::new(llm::Llm::new(a.llm.clone())), path, mode: hw::Mode::Quality, spk_release: true, partials: (12.0, 650), focus: None, chunk: 0.0 };
     match path {
         PathKind::V017 => {
             e.stt.set_pad(stt::PAD_V017);
@@ -353,10 +355,10 @@ fn warm(e: &Eng) -> std::thread::JoinHandle<(Value, Option<hw::Tier>)> {
 }
 
 /// The release path after the canonical input is built.
-fn core_text(e: &Eng, samples: &[f32], heard: Option<core::Heard>, pending: Pending, st: &mut Stages) -> String {
+fn core_text(e: &Eng, input: &vad::Input, heard: Option<core::Heard>, pending: Pending, st: &mut Stages) -> String {
     let h = match heard {
         Some(h) => h,
-        None => core::hear(&e.stt, if e.spk_release { Some(&e.spk) } else { None }, samples, true).unwrap_or_default(),
+        None => core::hear_input(&e.stt, if e.spk_release { Some(&e.spk) } else { None }, input, true).unwrap_or_default(),
     };
     st.stt = h.stt_ms;
     st.speaker = h.speaker_ms;
@@ -400,8 +402,8 @@ fn core_text(e: &Eng, samples: &[f32], heard: Option<core::Heard>, pending: Pend
 /// of the release, and the release's own budget decides what it waits for.
 fn spec_runner(e: &Eng) -> tachys::Runner<core::Heard> {
     let (stt, spk, llm, mode, spk_release) = (e.stt.clone(), e.spk.clone(), e.llm.clone(), e.mode, e.spk_release);
-    Arc::new(move |input: &[f32], gate: Option<&focus::Gate>, cancel: &AtomicBool| {
-        let h = core::hear(&stt, if spk_release { Some(&spk) } else { None }, input, true).ok()?;
+    Arc::new(move |input: &vad::Input, gate: Option<&focus::Gate>, cancel: &AtomicBool| {
+        let h = core::hear_input(&stt, if spk_release { Some(&spk) } else { None }, input, true).ok()?;
         let raw = gate.map(|g| g.apply(&h)).unwrap_or_else(|| h.raw.clone());
         if cancel.load(Ordering::SeqCst) || raw.trim().is_empty() {
             return Some(h);
@@ -425,6 +427,7 @@ fn spec_runner(e: &Eng) -> tachys::Runner<core::Heard> {
 fn take(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate: bool, rewarm: bool) -> NewTake {
     audio_env(true);
     e.llm.clear_memo(); // each take starts cold, like a new sentence would
+    e.stt.clear_memo(); // and Tachys off must transcribe for itself
     let mut a = clip.to_vec();
     a.extend(room_noise((quiet * 16_000.0) as usize, seed));
     let native = upsample(&a);
@@ -436,7 +439,7 @@ fn take(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate: bo
             llm.rewarm();
         });
     }
-    let tach = tachys::Tachys::new(live.clone(), Some(vadm), spec_runner(e), speculate, e.focus.clone());
+    let tach = tachys::Tachys::new(live.clone(), Some(vadm), spec_runner(e), speculate, e.focus.clone(), e.chunk, (e.chunk > 0.0).then(|| e.stt.clone()));
     tach.watch();
     let stop = Arc::new(AtomicBool::new(false));
     {
@@ -502,6 +505,7 @@ fn cold_main(a: &Args) {
     if e.path != PathKind::V017 {
         e.mode = resolve_mode(None); // tier timings aren't in yet on a first press
         e.partials = hw::partials(hw::detect().static_tier());
+        e.chunk = hw::chunk_secs(hw::detect().static_tier());
     }
     let vadm = vad_model();
     let t_launch = Instant::now();
@@ -549,13 +553,14 @@ fn main() {
     new.mode = resolve_mode(tier);
     let tier = tier.unwrap_or_else(|| h.static_tier());
     new.partials = hw::partials(tier);
+    new.chunk = hw::chunk_secs(tier);
     if old.path == PathKind::V019 {
         old.mode = new.mode;
         old.partials = new.partials;
     }
     eprintln!("[bench] v0.1.8: stt threads {}, llm {:?} | v0.1.9: stt threads {}, llm {:?}, tier {:?}, mode {:?}, speaker at release {}, load {}", old.stt.threads(), old.llm.opts(), new.stt.threads(), new.llm.opts(), tier, new.mode, new.spk_release, new_load);
     let mut out = json!({
-        "label": a.label, "legacy_path": format!("{:?}", old.path), "new_path": "v0.2.0 (focus on, no profile: dominant voice)", "os": std::env::consts::OS, "hw": h, "tier": tier, "mode": new.mode, "speaker_at_release": new.spk_release,
+        "label": a.label, "legacy_path": format!("{:?}", old.path), "new_path": "v0.2.2 (chunked speech model; focus on, no profile: dominant voice)", "os": std::env::consts::OS, "hw": h, "tier": tier, "mode": new.mode, "speaker_at_release": new.spk_release,
         "llm": a.llm.file_name().map(|f| f.to_string_lossy().to_string()),
         "warm": { "legacy": old_load, "new": new_load },
         "threads": { "legacy": { "stt": old.stt.threads(), "llm": old.llm.opts().threads }, "new": { "stt": new.stt.threads(), "llm": new.llm.opts().threads } }
@@ -574,9 +579,11 @@ fn main() {
             let mut st = Stages::default();
             let t = Instant::now();
             let tv = Instant::now();
+            e.stt.clear_memo();
             let mut tr = vad::VadTracker::new(&vadm, 16_000).unwrap();
+            tr.set_min_chunk(e.chunk);
             tr.push(&c.audio);
-            let input = vad::canonical_input(&c.audio, 16_000, tr.cut_native().filter(|x| *x < c.audio.len()));
+            let input = vad::canonical_chunks(&c.audio, 16_000, tr.cut_native().filter(|x| *x < c.audio.len()), &tr.chunk_bounds_native());
             st.vad = ms(tv);
             let pending = match &e.focus {
                 Some(cfg) => {
@@ -994,7 +1001,8 @@ fn mix_main(a: &Args) {
     let vadm = vad_model();
     let mut e = make_eng(a, PathKind::New);
     e.mode = hw::Mode::Speed; // rule-based cleanup: this run is about the speech model + focus
-    let (_load, _) = warm(&e).join().unwrap();
+    let (_load, tier) = warm(&e).join().unwrap();
+    e.chunk = hw::chunk_secs(tier.unwrap_or_else(|| hw::detect().static_tier()));
     let mut profiles: HashMap<String, Vec<f32>> = HashMap::new();
     for (s, ids) in &enroll {
         let embs: Vec<Vec<f32>> = ids.iter().filter_map(|id| e.spk.embed(&read_flac(&a.mix_dir.join("clips").join(format!("{id}.flac")))).ok().flatten()).collect();
@@ -1010,11 +1018,13 @@ fn mix_main(a: &Args) {
     let mut stt_ms = vec![];
     for t in &takes {
         let mut tr = vad::VadTracker::new(&vadm, 16_000).unwrap();
+        tr.set_min_chunk(e.chunk);
         tr.push(&t.audio);
-        let input = vad::canonical_input(&t.audio, 16_000, tr.cut_native().filter(|x| *x < t.audio.len()));
+        let input = vad::canonical_chunks(&t.audio, 16_000, tr.cut_native().filter(|x| *x < t.audio.len()), &tr.chunk_bounds_native());
         tr.flush();
         let ts = Instant::now();
-        let h = core::hear(&e.stt, None, &input, true).unwrap_or_default();
+        e.stt.clear_memo();
+        let h = core::hear_input(&e.stt, None, &input, true).unwrap_or_default();
         stt_ms.push(ms(ts));
         let r = norm_words(&t.refr);
         let (_, _, base_hits) = align_words(&r, &norm_words(&h.raw));

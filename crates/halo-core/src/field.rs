@@ -449,6 +449,24 @@ mod tests {
     }
 
     #[test]
+    fn insert_plan_pastes_long_plain_text_only() {
+        let t = classify(&fi("mousepad", "Untitled - Mousepad", "Edit"), false);
+        assert_eq!(t.method, InsertMethod::Type);
+        assert_eq!(insert_plan(&t, 40), InsertMethod::Type);
+        assert_eq!(insert_plan(&t, TYPE_MAX_CHARS + 1), InsertMethod::Paste);
+        // Search boxes and terminals keep typing; Docs keeps pasting.
+        let mut f = fi("chrome.exe", "YouTube - Google Chrome", "Edit");
+        f.aria_role = "combobox".into();
+        f.name = "Search".into();
+        let s = classify(&f, false);
+        assert_eq!(insert_plan(&s, 1000), InsertMethod::Type);
+        let term = classify(&fi("konsole", "~ : bash", "Terminal"), false);
+        assert_eq!(insert_plan(&term, 1000), InsertMethod::Type);
+        let docs = classify(&fi("chrome.exe", "Notes - Google Docs - Google Chrome", "Document"), false);
+        assert_eq!(insert_plan(&docs, 10), InsertMethod::Paste);
+    }
+
+    #[test]
     fn google_docs_pastes() {
         let t = classify(&fi("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "Robot notes - Google Docs - Google Chrome", "Document"), false);
         assert_eq!((t.kind, t.method, t.app.as_str(), t.host.as_deref()), (FieldKind::RichEditor, InsertMethod::Paste, "Google Docs", Some("Chrome")));

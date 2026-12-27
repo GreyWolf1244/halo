@@ -31,6 +31,9 @@ pub struct E2e {
     pub stt: f64,
     pub focus_wait: f64,
     pub focus_at_release: bool,
+    /// Speech-model chunks in the take, and how many were done before release.
+    pub chunks: u32,
+    pub chunks_ready: u32,
     pub clean: f64,
     pub llm_ran: bool,
     pub llm_fallback: bool,
@@ -48,15 +51,16 @@ pub struct E2e {
 pub fn take(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate: bool, field: Option<&mut Field>, path: InsertPath) -> E2e {
     audio_env(true);
     e.llm.clear_memo();
+    e.stt.clear_memo();
     let mut a = clip.to_vec();
     a.extend(room_noise((quiet * 16_000.0) as usize, seed));
     let native = upsample(&a);
     let live = audio::Live { buf: Arc::new(Mutex::new(Vec::new())), rate: MIC_RATE };
-    let tach = tachys::Tachys::new(live.clone(), Some(vadm), spec_runner(e), speculate, e.focus.clone());
+    let tach = tachys::Tachys::new(live.clone(), Some(vadm), spec_runner(e), speculate, e.focus.clone(), e.chunk, (e.chunk > 0.0).then(|| e.stt.clone()));
     tach.watch();
     let stop = Arc::new(AtomicBool::new(false));
     // Live preview + live speaker chip (app: auto_speaker on, a voice enrolled).
-    let chip = live_threads(e, &live, &tach, &stop);
+    let chip = live_threads(e, &live, &tach, &stop, path == InsertPath::V021);
     let mut field = field;
     if let Some(f) = field.as_deref_mut() {
         f.clear();
@@ -82,10 +86,12 @@ pub fn take(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate
     r.tachys_wait = outcome.waited_ms;
     r.hit = heard.is_some();
     r.focus_at_release = matches!(pending, Pending::Running(..));
+    r.chunks = outcome.chunks;
+    r.chunks_ready = outcome.chunks_ready;
     let t = Instant::now();
     let h = match heard {
         Some(h) => h,
-        None => core::hear(&e.stt, if e.spk_release { Some(&e.spk) } else { None }, &input, true).unwrap_or_default(),
+        None => core::hear_input(&e.stt, if e.spk_release { Some(&e.spk) } else { None }, &input, true).unwrap_or_default(),
     };
     r.stt = ms(t);
     let (gate, waited) = pending.wait();
@@ -108,13 +114,17 @@ pub fn take(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate
     if e.mode.llm() && !working.trim().is_empty() && wants_llm(&working) {
         r.llm_ran = true;
         let req = llm::Request { text: &working, style, app: "Text Editor", vocab: &[], fixes: &[] };
-        match e.mode.llm_budget_ms() {
+        let budget = match path {
+            InsertPath::V021 => e.mode.llm_budget_ms().map(Duration::from_millis),
+            InsertPath::New => hw::cleanup_budget(e.mode, release.elapsed()),
+        };
+        match budget {
             None => {
                 if let Ok(c) = e.llm.cleanup(&req) {
                     working = c;
                 }
             }
-            Some(b) => match e.llm.cleanup_within(&req, Duration::from_millis(b)) {
+            Some(b) => match e.llm.cleanup_within(&req, b) {
                 llm::Within::Done(c) => working = c,
                 _ => r.llm_fallback = true,
             },
@@ -141,7 +151,9 @@ pub fn take(e: &Eng, vadm: &Path, clip: &[f32], quiet: f32, seed: u64, speculate
 }
 
 /// The app's live preview and live speaker chip (pipeline.rs start()).
-fn live_threads(e: &Eng, live: &audio::Live, tach: &Arc<tachys::Tachys<core::Heard>>, stop: &Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+/// `chip_embeds`: v0.2.1's chip embeds the last 6 s every 2.5 s; v0.2.2's
+/// reads Focus on my voice's newest window instead (no extra work).
+fn live_threads(e: &Eng, live: &audio::Live, tach: &Arc<tachys::Tachys<core::Heard>>, stop: &Arc<AtomicBool>, chip_embeds: bool) -> std::thread::JoinHandle<()> {
     let (live, stop, stt, spk, tach) = (live.clone(), stop.clone(), e.stt.clone(), e.spk.clone(), tach.clone());
     let (secs, every) = e.partials;
     std::thread::spawn(move || {
@@ -155,21 +167,20 @@ fn live_threads(e: &Eng, live: &audio::Live, tach: &Arc<tachys::Tachys<core::Hea
                 let snap = live.snapshot_16k(secs);
                 let _ = stt.try_transcribe(&snap);
             }
-            if live.seconds() >= 1.6 && last_spk.elapsed() > Duration::from_millis(2500) && spk.is_loaded() && !tach.busy() && chip_on() {
+            if live.seconds() >= 1.6 && last_spk.elapsed() > Duration::from_millis(2500) && spk.is_loaded() && !tach.busy() {
                 last_spk = Instant::now();
-                let snap = live.snapshot_16k(6.0);
-                let _ = spk.try_embed(&snap);
+                if chip_embeds || !tach.has_focus() {
+                    let snap = live.snapshot_16k(6.0);
+                    let _ = spk.try_embed(&snap);
+                } else {
+                    let _ = tach.focus_latest();
+                }
             }
             std::thread::sleep(Duration::from_millis(every));
         }
     })
 }
 
-/// v0.2.2: with Focus on, the live chip reads the focus windows (no extra embedding). Set by main.
-static CHIP_EMBEDS: AtomicBool = AtomicBool::new(true);
-fn chip_on() -> bool {
-    CHIP_EMBEDS.load(Ordering::SeqCst)
-}
 
 /// A speaker's dictation of about `target` seconds: their test utterances in
 /// turn, 0.35 s apart (the ~3 s one is their shortest utterance).
@@ -230,6 +241,8 @@ fn breakdown(rs: &[&E2e]) -> Value {
         "llm_ran": rs.iter().filter(|r| r.llm_ran).count(),
         "llm_fallback": rs.iter().filter(|r| r.llm_fallback).count(),
         "focus_at_release": rs.iter().filter(|r| r.focus_at_release).count(),
+        "chunks": rs.iter().map(|r| r.chunks).sum::<u32>(),
+        "chunks_ready": rs.iter().map(|r| r.chunks_ready).sum::<u32>(),
         "typed": rs.iter().filter(|r| r.insert.method == "typed").count(),
         "pasted": rs.iter().filter(|r| r.insert.method == "pasted").count(),
         "insert_ok": rs.iter().filter(|r| r.insert.ok).count(),
@@ -240,7 +253,6 @@ fn breakdown(rs: &[&E2e]) -> Value {
 
 pub fn main(a: &Args) {
     let path = if a.insert == "v021" { InsertPath::V021 } else { InsertPath::New };
-    CHIP_EMBEDS.store(std::env::var("HALO_E2E_CHIP").map(|v| v != "0").unwrap_or(true), Ordering::SeqCst);
     let (enroll, takes) = load_mix(&a.mix_dir);
     let vadm = vad_model();
     let mut e = make_eng(a, PathKind::New);
@@ -248,6 +260,8 @@ pub fn main(a: &Args) {
     e.mode = resolve_mode(tier);
     let tier = tier.unwrap_or_else(|| hw::detect().static_tier());
     e.partials = hw::partials(tier);
+    // v0.2.1 had no chunking; HALO_CHUNK_SECS overrides either way.
+    e.chunk = if path == InsertPath::V021 && std::env::var_os("HALO_CHUNK_SECS").is_none() { 0.0 } else { hw::chunk_secs(tier) };
     let mut profiles: HashMap<String, Vec<f32>> = HashMap::new();
     for (s, ids) in &enroll {
         let embs: Vec<Vec<f32>> = ids.iter().filter_map(|id| e.spk.embed(&read_flac(&a.mix_dir.join("clips").join(format!("{id}.flac")))).ok().flatten()).collect();
@@ -270,7 +284,7 @@ pub fn main(a: &Args) {
             None
         }
     };
-    let mut out = json!({ "label": a.label, "os": std::env::consts::OS, "hw": hw::detect(), "tier": tier, "mode": e.mode, "insert_path": format!("{path:?}"), "chip_embeds": chip_on(), "field": field.is_some() });
+    let mut out = json!({ "label": a.label, "os": std::env::consts::OS, "hw": hw::detect(), "tier": tier, "mode": e.mode, "path": format!("{path:?}"), "chunk_secs": e.chunk, "field": field.is_some() });
 
     // Insert alone: v0.2.1 typing / paste vs v0.2.2's, by text length.
     if let Some(f) = field.as_mut() {
@@ -317,8 +331,8 @@ pub fn main(a: &Args) {
                 let mut r = take(&e, &vadm, &audio, quiet, seed, true, field.as_mut(), path);
                 r.id = format!("{spk}-{}s-{}", target as u32, if quiet > 0.0 { "pause" } else { "nopause" });
                 eprintln!(
-                    "[e2e] {} ({:.1} s, {} clips): total {:.0} ms = ready {:.0} (finish {:.0} hit {} wait {:.0}, stt {:.0}, focus {:.0}, clean {:.0}{}, punct {:.0}) + insert {:.0} ({} {} ch, focus {:.0}, settle {:.0}, inject {:.0}) ok {}",
-                    r.id, r.secs, ids.len(), r.total, r.text_ready, r.finish, r.hit, r.tachys_wait, r.stt, r.focus_wait, r.clean, if r.llm_ran { if r.llm_fallback { " llm-fallback" } else { " llm" } } else { "" }, r.punct, r.insert.visible_ms, r.insert.method, r.insert.chars, r.insert.focus_ms, r.insert.settle_ms, r.insert.inject_ms, r.insert.ok
+                    "[e2e] {} ({:.1} s, {} clips): total {:.0} ms = ready {:.0} (finish {:.0} hit {} wait {:.0}, chunks {}/{}, stt {:.0}, focus {:.0}, clean {:.0}{}, punct {:.0}) + insert {:.0} ({} {} ch, focus {:.0}, settle {:.0}, inject {:.0}) ok {}",
+                    r.id, r.secs, ids.len(), r.total, r.text_ready, r.finish, r.hit, r.tachys_wait, r.chunks_ready, r.chunks, r.stt, r.focus_wait, r.clean, if r.llm_ran { if r.llm_fallback { " llm-fallback" } else { " llm" } } else { "" }, r.punct, r.insert.visible_ms, r.insert.method, r.insert.chars, r.insert.focus_ms, r.insert.settle_ms, r.insert.inject_ms, r.insert.ok
                 );
                 if si < a.offcheck {
                     let off = take(&e, &vadm, &audio, quiet, seed, false, None, path);

@@ -49,6 +49,11 @@ pub struct VadTracker {
     /// Closed speech segments (16 kHz sample ranges), in order.
     segs: Vec<(usize, usize)>,
     flushed: bool,
+    /// v0.2.2 chunking: the speech model hears a long take in chunks cut in
+    /// the middle of pauses (see `chunk_bounds_native`). 0 = never cut.
+    min_chunk16: usize,
+    bounds16: Vec<usize>,
+    prev_detected: bool,
 }
 
 impl VadTracker {
@@ -70,7 +75,13 @@ impl VadTracker {
         };
         let vad = VoiceActivityDetector::create(&cfg, 30.0).ok_or("Couldn't load the voice detector")?;
         let rs = if rate as usize == RATE { None } else { Some(LinearResampler::create(rate as i32, RATE as i32).ok_or("resampler")?) };
-        Ok(VadTracker { vad, rs, rate, pending: Vec::new(), seen16: 0, last_voice16: None, all16: Vec::new(), segs: Vec::new(), flushed: false })
+        Ok(VadTracker { vad, rs, rate, pending: Vec::new(), seen16: 0, last_voice16: None, all16: Vec::new(), segs: Vec::new(), flushed: false, min_chunk16: 0, bounds16: Vec::new(), prev_detected: false })
+    }
+
+    /// Cut the take into chunks of at least `secs` seconds (0 = one piece).
+    /// Set before the first push.
+    pub fn set_min_chunk(&mut self, secs: f32) {
+        self.min_chunk16 = (secs.max(0.0) * RATE as f32) as usize;
     }
 
     /// Feed newly recorded samples (at the mic rate). Returns true if a new
@@ -87,11 +98,28 @@ impl VadTracker {
             self.all16.extend_from_slice(&self.pending[off..off + WINDOW]);
             off += WINDOW;
             self.seen16 += WINDOW;
-            if self.vad.detected() {
+            let detected = self.vad.detected();
+            if detected {
                 self.last_voice16 = Some(self.seen16);
                 voiced = true;
             }
             self.take_segments();
+            // Speech starts again after a closed segment: the middle of that
+            // pause is a chunk boundary once the chunk is long enough. Known
+            // the moment the next word starts, so everything before it can be
+            // transcribed while the key is still held.
+            if detected && !self.prev_detected && self.min_chunk16 > 0 {
+                if let Some(&(_, end)) = self.segs.last() {
+                    let onset = self.seen16 - WINDOW;
+                    if onset > end {
+                        let b = end + (onset - end) / 2;
+                        if b >= self.bounds16.last().copied().unwrap_or(0) + self.min_chunk16 {
+                            self.bounds16.push(b);
+                        }
+                    }
+                }
+            }
+            self.prev_detected = detected;
         }
         self.pending.drain(..off);
         voiced
@@ -129,12 +157,66 @@ impl VadTracker {
         self.last_voice16.is_some()
     }
 
+    /// Chunk boundaries so far, in mic-rate samples (each in the middle of a
+    /// pause, at least the minimum chunk length apart). Only grows, and the
+    /// same audio always gives the same boundaries, so the speculative pass
+    /// and the release cut a take identically.
+    pub fn chunk_bounds_native(&self) -> Vec<usize> {
+        self.bounds16.iter().map(|&b| ((b as u64 * self.rate as u64) / RATE as u64) as usize).collect()
+    }
+
     /// Where the release input ends, in mic-rate samples (None: no voice heard,
     /// so the whole take is used as before).
     pub fn cut_native(&self) -> Option<usize> {
         let c16 = self.last_voice16? + TAIL;
         Some(((c16 as u64 * self.rate as u64 + RATE as u64 - 1) / RATE as u64) as usize)
     }
+}
+
+/// What the speech model hears for a take: chunks (16 kHz) and where each
+/// starts in the take (seconds), so word times line up with the voice
+/// detector's (Focus on my voice masks words by time).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Input {
+    pub chunks: Vec<Vec<f32>>,
+    pub starts: Vec<f32>,
+}
+
+impl Input {
+    /// One piece (no chunking).
+    pub fn whole(samples: Vec<f32>) -> Input {
+        Input { chunks: vec![samples], starts: vec![0.0] }
+    }
+
+    /// All chunks back to back (for saving the audio, speaker ID).
+    pub fn concat(&self) -> Vec<f32> {
+        let mut v = Vec::with_capacity(self.chunks.iter().map(|c| c.len()).sum());
+        for c in &self.chunks {
+            v.extend_from_slice(c);
+        }
+        v
+    }
+
+    pub fn secs(&self) -> f32 {
+        self.chunks.iter().map(|c| c.len()).sum::<usize>() as f32 / RATE as f32
+    }
+}
+
+/// The release input in chunks: the take up to the canonical cut, split at
+/// `bounds` (mic-rate samples, from `chunk_bounds_native`), each piece
+/// resampled on its own. With no boundary before the cut it is exactly
+/// `canonical_input`. Pure function of its arguments.
+pub fn canonical_chunks(native: &[f32], rate: u32, cut: Option<usize>, bounds: &[usize]) -> Input {
+    let end = cut.map(|c| c.min(native.len())).unwrap_or(native.len());
+    let mut pts = vec![0usize];
+    pts.extend(bounds.iter().copied().filter(|&b| b > 0 && b < end));
+    pts.push(end);
+    let mut out = Input::default();
+    for w in pts.windows(2) {
+        out.chunks.push(crate::audio::resample(&native[w[0]..w[1]], rate));
+        out.starts.push(w[0] as f32 / rate as f32);
+    }
+    out
 }
 
 /// The 16 kHz input the release path hands the models: the take up to the

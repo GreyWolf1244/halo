@@ -335,7 +335,7 @@ impl Injector {
         let _ = self.conn.get_input_focus().map(|c| c.reply());
     }
 
-    fn tap_sym(&self, sym: u32, shift_kc: u8) -> bool {
+    fn tap_sym(&self, sym: u32, shift_kc: u8, paced: bool) -> bool {
         let Some((kc, shift)) = self.find(sym) else { return false };
         if shift {
             self.key(shift_kc, true);
@@ -345,15 +345,27 @@ impl Injector {
         if shift {
             self.key(shift_kc, false);
         }
-        self.sync();
-        // v0.1.9: 1 ms (was 2): the sync above already waits for the X server
-        // to take the key; this only paces the target app. Halves the fixed
-        // cost of typing (about 80 ms saved on an 80-character dictation).
-        std::thread::sleep(Duration::from_millis(1));
+        if paced {
+            self.sync();
+            // v0.1.9: 1 ms (was 2): the sync above already waits for the X server
+            // to take the key; this only paces the target app. Halves the fixed
+            // cost of typing (about 80 ms saved on an 80-character dictation).
+            std::thread::sleep(Duration::from_millis(1));
+        }
         true
     }
 
     fn type_text(&mut self, text: &str, soft_newlines: bool) -> Result<(), String> {
+        self.type_text_with(text, soft_newlines, true)
+    }
+
+    /// `paced`: a round trip and 1 ms after every character (v0.2.1). Unpaced
+    /// (v0.2.2): the keys go out in order without waiting, with a round trip
+    /// every BATCH characters so the request queue stays short. The X server
+    /// delivers them in order and each event carries the modifier state of
+    /// its moment, so Shift+letter pairs can't get mixed up.
+    fn type_text_with(&mut self, text: &str, soft_newlines: bool, paced: bool) -> Result<(), String> {
+        const BATCH: usize = 32;
         self.reload_map()?;
         let shift_kc = self.find(keymap::XK_SHIFT_L).map(|(k, _)| k).unwrap_or(50);
         // Characters the current layout can't type get a spare keycode, mapped
@@ -381,15 +393,18 @@ impl Injector {
             std::thread::sleep(Duration::from_millis(40));
             self.reload_map()?;
         }
-        for c in text.chars() {
+        for (i, c) in text.chars().enumerate() {
             let s = keymap::char_keysym(c);
             let soft = s == keymap::XK_RETURN && soft_newlines;
             if soft {
                 self.key(shift_kc, true);
             }
-            let ok = self.tap_sym(s, shift_kc);
+            let ok = self.tap_sym(s, shift_kc, paced);
             if soft {
                 self.key(shift_kc, false);
+                self.sync();
+            }
+            if !paced && (i + 1) % BATCH == 0 {
                 self.sync();
             }
             if !ok {
@@ -397,6 +412,7 @@ impl Injector {
                 return Err(format!("Couldn't type “{c}” on this keyboard layout"));
             }
         }
+        self.sync();
         self.restore(&remapped);
         Ok(())
     }
@@ -413,19 +429,27 @@ impl Injector {
         self.sync();
     }
 
-    fn chord(&mut self, syms: &[u32]) -> Result<(), String> {
+    /// `paced` (v0.2.1): 8 ms after each press, 4 ms after each release.
+    /// Unpaced (v0.2.2): in order with one round trip; the server applies
+    /// the modifier before the letter either way.
+    fn chord_with(&mut self, syms: &[u32], paced: bool) -> Result<(), String> {
         self.reload_map()?;
         let kcs: Vec<u8> = syms.iter().map(|&s| self.find(s).map(|(k, _)| k).ok_or_else(|| format!("No key for keysym {s:#x}"))).collect::<Result<_, _>>()?;
         for &k in &kcs {
             self.key(k, true);
-            self.sync();
-            std::thread::sleep(Duration::from_millis(8));
+            if paced {
+                self.sync();
+                std::thread::sleep(Duration::from_millis(8));
+            }
         }
         for &k in kcs.iter().rev() {
             self.key(k, false);
-            self.sync();
-            std::thread::sleep(Duration::from_millis(4));
+            if paced {
+                self.sync();
+                std::thread::sleep(Duration::from_millis(4));
+            }
         }
+        self.sync();
         Ok(())
     }
 
@@ -494,13 +518,22 @@ pub fn type_text(text: &str, soft_newlines: bool) -> Result<(), String> {
     with_injector(|i| i.type_text(text, soft_newlines))
 }
 
+/// v0.2.2 typing: no wait between characters (see `type_text_with`).
+pub fn type_text_fast(text: &str, soft_newlines: bool) -> Result<(), String> {
+    with_injector(|i| i.type_text_with(text, soft_newlines, false))
+}
+
 /// Ctrl+V (Ctrl+Shift+V in terminals).
 pub fn paste_keys(terminal: bool) -> Result<(), String> {
+    paste_keys_with(terminal, true)
+}
+
+pub fn paste_keys_with(terminal: bool, paced: bool) -> Result<(), String> {
     with_injector(|i| {
         if terminal {
-            i.chord(&[keymap::XK_CONTROL_L, keymap::XK_SHIFT_L, keymap::XK_V])
+            i.chord_with(&[keymap::XK_CONTROL_L, keymap::XK_SHIFT_L, keymap::XK_V], paced)
         } else {
-            i.chord(&[keymap::XK_CONTROL_L, keymap::XK_V])
+            i.chord_with(&[keymap::XK_CONTROL_L, keymap::XK_V], paced)
         }
     })
 }

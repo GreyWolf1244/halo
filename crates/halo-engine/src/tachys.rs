@@ -13,7 +13,8 @@
 
 use crate::audio::Live;
 use crate::focus::{Focus, FocusCfg, Gate, Pending};
-use crate::vad::{self, VadTracker};
+use crate::stt::Stt;
+use crate::vad::{self, Input, VadTracker};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -24,11 +25,11 @@ use std::time::{Duration, Instant};
 /// take's focus decision (None when "Focus on my voice" is off). It must be a
 /// pure function of those (side effects wait for the release), and should
 /// give up early when `cancel` is set.
-pub type Runner<T> = Arc<dyn Fn(&[f32], Option<&Gate>, &AtomicBool) -> Option<T> + Send + Sync>;
+pub type Runner<T> = Arc<dyn Fn(&Input, Option<&Gate>, &AtomicBool) -> Option<T> + Send + Sync>;
 
 struct Job<T> {
     cut: usize,
-    input: Arc<Vec<f32>>,
+    input: Arc<Input>,
     gate: Option<Gate>,
     cancel: Arc<AtomicBool>,
     slot: Arc<(Mutex<Option<Option<T>>>, Condvar)>,
@@ -58,6 +59,10 @@ pub struct Outcome {
     /// and whether the release still had windows to embed.
     pub focus_hold_ms: f64,
     pub focus_at_release: bool,
+    /// v0.2.2 chunking: chunks in the release input, and how many of them the
+    /// speech model had already done while the key was held.
+    pub chunks: u32,
+    pub chunks_ready: u32,
 }
 
 struct Inner<T> {
@@ -65,6 +70,9 @@ struct Inner<T> {
     consumed: usize,
     job: Option<Job<T>>,
     started: u32,
+    /// Chunks handed to the speech model while the key is held (in order, one at a time).
+    chunks_sent: usize,
+    chunk_worker: Option<JoinHandle<()>>,
 }
 
 pub struct Tachys<T: Send + 'static> {
@@ -72,6 +80,7 @@ pub struct Tachys<T: Send + 'static> {
     runner: Runner<T>,
     speculate: bool,
     focus: Option<Focus>,
+    stt: Option<Arc<Stt>>,
     inner: Mutex<Inner<T>>,
     stop: Arc<AtomicBool>,
     watcher: Mutex<Option<JoinHandle<()>>>,
@@ -85,10 +94,20 @@ impl<T: Send + 'static> Tachys<T> {
     /// the whole take is used, as before.
     ///
     /// `focus`: "Focus on my voice" (needs the voice detector; ignored without it).
-    pub fn new(live: Live, vad_model: Option<&Path>, runner: Runner<T>, speculate: bool, focus: Option<FocusCfg>) -> Arc<Self> {
-        let vad = vad_model.and_then(|m| VadTracker::new(m, live.rate).map_err(|e| eprintln!("[halo] vad: {e}")).ok());
+    ///
+    /// `chunk_secs` (v0.2.2): the speech model hears takes in chunks of at
+    /// least this long, cut in the middle of pauses (0 = the whole take at
+    /// once, as before). With `stt` given and `speculate` on, each chunk is
+    /// transcribed as soon as the next word after it starts, so on release
+    /// only the last chunk is left. Chunks are cut the same way with
+    /// speculation on or off, so the text is the same.
+    pub fn new(live: Live, vad_model: Option<&Path>, runner: Runner<T>, speculate: bool, focus: Option<FocusCfg>, chunk_secs: f32, stt: Option<Arc<Stt>>) -> Arc<Self> {
+        let mut vad = vad_model.and_then(|m| VadTracker::new(m, live.rate).map_err(|e| eprintln!("[halo] vad: {e}")).ok());
+        if let Some(v) = vad.as_mut() {
+            v.set_min_chunk(chunk_secs);
+        }
         let focus = if vad.is_some() { focus.map(Focus::new) } else { None };
-        Arc::new(Tachys { live, runner, speculate, focus, inner: Mutex::new(Inner { vad, consumed: 0, job: None, started: 0 }), stop: Arc::new(AtomicBool::new(false)), watcher: Mutex::new(None), epoch: Default::default() })
+        Arc::new(Tachys { live, runner, speculate, focus, stt, inner: Mutex::new(Inner { vad, consumed: 0, job: None, started: 0, chunks_sent: 0, chunk_worker: None }), stop: Arc::new(AtomicBool::new(false)), watcher: Mutex::new(None), epoch: Default::default() })
     }
 
     /// Start the watcher (every 40 ms while the key is held).
@@ -99,7 +118,9 @@ impl<T: Send + 'static> Tachys<T> {
             .spawn(move || {
                 while !me.stop.load(Ordering::SeqCst) {
                     me.tick();
-                    std::thread::sleep(Duration::from_millis(40));
+                    // Woken at once by finish() (v0.2.2: the release no
+                    // longer waits out the rest of this sleep).
+                    std::thread::park_timeout(Duration::from_millis(40));
                 }
             })
             .ok();
@@ -118,9 +139,20 @@ impl<T: Send + 'static> Tachys<T> {
         self.inner.lock().unwrap().vad.is_some()
     }
 
+    /// Focus on my voice is on for this take.
+    pub fn has_focus(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    /// Focus: the newest window embedding (for the live speaker chip).
+    pub fn focus_latest(&self) -> Option<Vec<f32>> {
+        self.focus.as_ref().and_then(|f| f.latest())
+    }
+
     /// A speculative pass is running (live partials stay out of its way).
     pub fn busy(&self) -> bool {
-        self.inner.lock().unwrap().job.as_ref().map(|j| !j.done()).unwrap_or(false)
+        let g = self.inner.lock().unwrap();
+        g.job.as_ref().map(|j| !j.done()).unwrap_or(false) || g.chunk_worker.as_ref().map(|h| !h.is_finished()).unwrap_or(false)
     }
 
     fn catch_up(&self, g: &mut Inner<T>) -> bool {
@@ -162,6 +194,7 @@ impl<T: Send + 'static> Tachys<T> {
         if !self.speculate {
             return;
         }
+        self.send_chunks(&mut g);
         let Some(cut) = g.vad.as_ref().and_then(|v| v.cut_native()) else { return };
         if g.consumed < cut {
             return; // the quiet tail hasn't been heard yet
@@ -178,14 +211,53 @@ impl<T: Send + 'static> Tachys<T> {
         }
         let input = {
             let b = self.live.buf.lock().unwrap();
-            vad::canonical_input(&b[..cut.min(b.len())], self.live.rate, Some(cut))
+            let bounds = g.vad.as_ref().map(|v| v.chunk_bounds_native()).unwrap_or_default();
+            vad::canonical_chunks(&b[..cut.min(b.len())], self.live.rate, Some(cut), &bounds)
         };
         let prev = g.job.take();
         g.started += 1;
         g.job = Some(self.spawn(cut, input, gate, prev));
     }
 
-    fn spawn(&self, cut: usize, input: Vec<f32>, gate: Option<Gate>, prev: Option<Job<T>>) -> Job<T> {
+    /// Closed chunks (everything before a boundary) to the speech model, one
+    /// at a time, on a worker that stays out of a running pass's way (the
+    /// model is shared; its memo keeps the answers for the release).
+    fn send_chunks(&self, g: &mut Inner<T>) {
+        let Some(stt) = self.stt.clone() else { return };
+        let bounds = match g.vad.as_ref() {
+            Some(v) => v.chunk_bounds_native(),
+            None => return,
+        };
+        if bounds.len() <= g.chunks_sent {
+            return;
+        }
+        let mut todo = vec![];
+        {
+            let b = self.live.buf.lock().unwrap();
+            for k in g.chunks_sent..bounds.len() {
+                let a = if k == 0 { 0 } else { bounds[k - 1] };
+                let e = bounds[k].min(b.len());
+                if e > a {
+                    todo.push(crate::audio::resample(&b[a..e], self.live.rate));
+                }
+            }
+        }
+        g.chunks_sent = bounds.len();
+        let prev = g.chunk_worker.take();
+        g.chunk_worker = std::thread::Builder::new()
+            .name("halo-chunks".into())
+            .spawn(move || {
+                if let Some(p) = prev {
+                    let _ = p.join();
+                }
+                for c in todo {
+                    let _ = stt.transcribe_memo(&c);
+                }
+            })
+            .ok();
+    }
+
+    fn spawn(&self, cut: usize, input: Input, gate: Option<Gate>, prev: Option<Job<T>>) -> Job<T> {
         let input = Arc::new(input);
         let g2 = gate.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -213,9 +285,10 @@ impl<T: Send + 'static> Tachys<T> {
     /// at the mic rate. Returns the canonical input, the focus decision (ready,
     /// or still embedding the last segment beside the speech model) and, on a
     /// hit, the speculative result (waiting for it if it is still running).
-    pub fn finish(&self, all: &[f32]) -> (Vec<f32>, Pending, Option<T>, Outcome) {
+    pub fn finish(&self, all: &[f32]) -> (Input, Pending, Option<T>, Outcome) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.watcher.lock().unwrap().take() {
+            h.thread().unpark();
             let _ = h.join();
         }
         let t = Instant::now();
@@ -232,7 +305,8 @@ impl<T: Send + 'static> Tachys<T> {
             }
         }
         let cut = g.vad.as_ref().and_then(|v| v.cut_native()).filter(|c| *c < all.len());
-        let input = vad::canonical_input(all, self.live.rate, cut);
+        let bounds = g.vad.as_ref().map(|v| v.chunk_bounds_native()).unwrap_or_default();
+        let input = vad::canonical_chunks(all, self.live.rate, cut, &bounds);
         let pending = match self.focus.as_ref() {
             Some(f) => {
                 let v = g.vad.as_mut().unwrap();
@@ -241,7 +315,11 @@ impl<T: Send + 'static> Tachys<T> {
             }
             None => Pending::Off,
         };
-        let mut out = Outcome { started: g.started, trimmed_secs: cut.map(|c| (all.len() - c) as f32 / self.live.rate as f32).unwrap_or(0.0), vad_ms: t.elapsed().as_secs_f64() * 1000.0, ..Default::default() };
+        let chunks_ready = match &self.stt {
+            Some(s) => input.chunks.iter().filter(|c| s.memo_has(c)).count() as u32,
+            None => 0,
+        };
+        let mut out = Outcome { chunks: input.chunks.len() as u32, chunks_ready, started: g.started, trimmed_secs: cut.map(|c| (all.len() - c) as f32 / self.live.rate as f32).unwrap_or(0.0), vad_ms: t.elapsed().as_secs_f64() * 1000.0, ..Default::default() };
         if let Some(f) = &self.focus {
             out.focus_hold_ms = *f.hold_ms.lock().unwrap();
             out.focus_at_release = matches!(pending, Pending::Running(..));

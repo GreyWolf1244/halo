@@ -129,6 +129,31 @@ fn x11_everything() {
     typer.join().unwrap().expect("type_text");
     assert_eq!(got, text);
 
+    // ---- v0.2.2 fast typing (no wait per character): same keys, same order, Shift right.
+    let text = "Fast Typing: Halo's 2nd TEST, é ok?";
+    let typer = std::thread::spawn(move || halo_linux::type_text_fast(text, false));
+    let mut got = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && got.chars().count() < text.chars().count() {
+        match conn.poll_for_event().unwrap() {
+            Some(Event::KeyPress(e)) => {
+                let shift = u16::from(e.state) & u16::from(KeyButMask::SHIFT) != 0;
+                let sym = keysym_of(&conn, e.detail, shift);
+                if (0xffe1..=0xffee).contains(&sym) {
+                    continue;
+                }
+                let c = if sym >= 0x0100_0000 { char::from_u32(sym - 0x0100_0000) } else { char::from_u32(sym) };
+                if let Some(c) = c {
+                    got.push(c);
+                }
+            }
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    typer.join().unwrap().expect("type_text_fast");
+    assert_eq!(got, text);
+
     // ---- paste: clipboard holds the text, Ctrl+V is pressed, the old clipboard comes back.
     halo_linux::copy_text("old clipboard").unwrap();
     std::thread::sleep(Duration::from_millis(100));
@@ -150,6 +175,25 @@ fn x11_everything() {
     let mut other = arboard::Clipboard::new().unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(other.get_text().unwrap(), "old clipboard", "clipboard restored");
+
+    // ---- v0.2.2 fast paste: Ctrl+V with no pauses, the old clipboard still comes back.
+    let paster = std::thread::spawn(|| halo_linux::paste_text_fast("fast pasted words", true));
+    let mut saw_ctrl_v = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !saw_ctrl_v {
+        if let Some(Event::KeyPress(e)) = conn.poll_for_event().unwrap() {
+            let ctrl = u16::from(e.state) & u16::from(KeyButMask::CONTROL) != 0;
+            if ctrl && keysym_of(&conn, e.detail, false) == 0x76 {
+                saw_ctrl_v = true;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    paster.join().unwrap().expect("paste_text_fast");
+    assert!(saw_ctrl_v, "fast paste: Ctrl+V was pressed");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(other.get_text().unwrap(), "old clipboard", "fast paste: clipboard restored");
 
     // ---- focus info from the active window (no window manager: may be unknown)
     let f = halo_linux::focus_info();

@@ -142,6 +142,13 @@ impl Focus {
         plan(self.cfg.lite, &focus::windows(segs)).into_iter().filter(|(w, _)| !c.contains_key(w)).map(|(w, r)| (w, r.map(|r| slice(audio16, r).to_vec()), rms(slice(audio16, w)))).collect()
     }
 
+    /// The newest window's embedding so far (v0.2.2: the live speaker chip
+    /// reads this instead of embedding the take again while focus is on).
+    pub fn latest(&self) -> Option<Vec<f32>> {
+        let c = self.cache.lock().unwrap();
+        c.iter().filter(|(_, v)| v.0.is_some()).max_by_key(|(w, _)| w.0).and_then(|(_, v)| v.0.clone())
+    }
+
     /// Embed windows found by `todo` (while the key is held).
     pub fn embed_todo(&self, todo: Vec<((usize, usize), Option<Vec<f32>>, f32)>) {
         if todo.is_empty() {

@@ -425,12 +425,45 @@ pub fn from_atspi(a: &AtspiFocus) -> FocusInfo {
 /// Long text pastes instead of typing (typing 2,000 characters takes a while).
 pub const LONG_TEXT_CHARS: usize = 240;
 
+/// v0.2.2: plain text fields take typed text up to this many characters;
+/// longer text is pasted (one Ctrl+V, the clipboard put back afterwards),
+/// so the wait after release doesn't grow with the length of what was said.
+/// Search boxes, address bars and terminals are always typed (autocomplete,
+/// shells); rich editors (Google Docs...) always pasted.
+pub const TYPE_MAX_CHARS: usize = 240;
+
+/// How v0.2.2 inserts `chars` characters into `t` (see TYPE_MAX_CHARS).
+pub fn insert_plan(t: &Target, chars: usize) -> InsertMethod {
+    match (t.method, t.kind) {
+        (InsertMethod::Type, FieldKind::Text) if chars > TYPE_MAX_CHARS => InsertMethod::Paste,
+        (m, _) => m,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn fi(exe: &str, title: &str, ct: &str) -> FocusInfo {
         FocusInfo { exe: exe.into(), window_title: title.into(), control_type: ct.into(), has_element: true, ..Default::default() }
+    }
+
+    #[test]
+    fn insert_plan_pastes_long_plain_text_only() {
+        let t = classify(&fi("mousepad", "Untitled - Mousepad", "Edit"), false);
+        assert_eq!(t.method, InsertMethod::Type);
+        assert_eq!(insert_plan(&t, 40), InsertMethod::Type);
+        assert_eq!(insert_plan(&t, TYPE_MAX_CHARS + 1), InsertMethod::Paste);
+        // Search boxes and terminals keep typing; Docs keeps pasting.
+        let mut f = fi("chrome.exe", "YouTube - Google Chrome", "Edit");
+        f.aria_role = "combobox".into();
+        f.name = "Search".into();
+        let s = classify(&f, false);
+        assert_eq!(insert_plan(&s, 1000), InsertMethod::Type);
+        let term = classify(&fi("konsole", "~ : bash", "Terminal"), false);
+        assert_eq!(insert_plan(&term, 1000), InsertMethod::Type);
+        let docs = classify(&fi("chrome.exe", "Notes - Google Docs - Google Chrome", "Document"), false);
+        assert_eq!(insert_plan(&docs, 10), InsertMethod::Paste);
     }
 
     #[test]

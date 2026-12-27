@@ -274,6 +274,53 @@ mod imp {
         Ok(())
     }
 
+    /// v0.2.2 typing: the keys go out without a wait per character.
+    pub fn type_text_fast(text: &str, soft_newlines: bool) -> Result<(), String> {
+        match session() {
+            SessionKind::X11 => x11::type_text_fast(text, soft_newlines),
+            SessionKind::Wayland => Err("Typing goes through paste on Wayland".into()),
+        }
+    }
+
+    /// v0.2.2 paste: Ctrl+V right after the clipboard is ours (15 ms instead
+    /// of 60) and no pauses inside the chord. The old clipboard still comes
+    /// back 0.7 s later, on a thread, so the text is in before that.
+    pub fn paste_text_fast(text: &str, restore: bool) -> Result<(), String> {
+        let saved = if restore { clip::get() } else { None };
+        clip::set(text, true)?;
+        std::thread::sleep(Duration::from_millis(15));
+        let terminal = LAST_TERMINAL.load(Ordering::SeqCst);
+        let r = match session() {
+            SessionKind::X11 => x11::paste_keys_with(terminal, false),
+            SessionKind::Wayland => portal::paste_keys(terminal),
+        };
+        if let Err(e) = r {
+            return Err(if session() == SessionKind::Wayland { format!("Copied — press Ctrl+V ({e})") } else { e });
+        }
+        if let Some(old) = saved {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(700));
+                let _ = clip::set(&old, false);
+            });
+        }
+        Ok(())
+    }
+
+    /// v0.2.2 insert: the way `halo_core::field::insert_plan` picks for this
+    /// field and text (fast typing, else paste; typing falls back to paste).
+    /// Returns what was done ("typed" / "pasted").
+    pub fn insert_text(text: &str, target: &halo_core::field::Target, restore: bool) -> (Result<(), String>, &'static str) {
+        use halo_core::field::InsertMethod;
+        match halo_core::field::insert_plan(target, text.chars().count()) {
+            InsertMethod::Type => match type_text_fast(text, target.soft_newlines) {
+                Ok(()) => (Ok(()), "typed"),
+                Err(_) => (paste_text_fast(text, restore), "pasted"),
+            },
+            InsertMethod::Paste => (paste_text_fast(text, restore), "pasted"),
+            InsertMethod::Clipboard => (copy_text(text), "clipboard"),
+        }
+    }
+
     pub fn copy_text(text: &str) -> Result<(), String> {
         clip::set(text, false)
     }

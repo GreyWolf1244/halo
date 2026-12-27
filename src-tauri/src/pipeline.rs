@@ -342,11 +342,11 @@ fn fast_cleanup() -> bool {
 /// What the speculative pass runs: layers 1-3 on the canonical input, no side effects.
 fn spec_runner(app: &AppHandle, target: Target, settings: crate::settings::Settings, focus_ids: Vec<i64>) -> halo_engine::tachys::Runner<core::Heard> {
     let app = app.clone();
-    Arc::new(move |input: &[f32], gate: Option<&Gate>, cancel: &AtomicBool| {
+    Arc::new(move |input: &halo_engine::vad::Input, gate: Option<&Gate>, cancel: &AtomicBool| {
         let st = app.state::<AppState>();
         // With focus on, the window embeddings say who is talking.
         let want_spk = gate.is_none() && speaker_at_release(&st, &settings);
-        let h = core::hear(&st.stt, if want_spk { Some(&*st.spk) } else { None }, input, true).ok()?;
+        let h = core::hear_input(&st.stt, if want_spk { Some(&*st.spk) } else { None }, input, true).ok()?;
         let raw = focused_text(gate, &h);
         if cancel.load(Ordering::SeqCst) || raw.trim().is_empty() {
             return Some(h);
@@ -424,7 +424,9 @@ pub fn start(app: &AppHandle) {
         Some((c, ids)) => (Some(c), ids),
         None => (None, vec![]),
     };
-    let tachys = Tachys::new(live.clone(), st.vad_model.as_deref(), spec_runner(app, target.clone(), settings.clone(), focus_ids.clone()), !fake && tachys_on(), focus);
+    // v0.2.2: long takes are transcribed chunk by chunk while the key is held.
+    let chunk = if fake { 0.0 } else { halo_engine::hw::chunk_secs(*st.tier.lock().unwrap()) };
+    let tachys = Tachys::new(live.clone(), st.vad_model.as_deref(), spec_runner(app, target.clone(), settings.clone(), focus_ids.clone()), !fake && tachys_on(), focus, chunk, Some(st.stt.clone()));
     tachys.watch();
     *st.session.lock().unwrap() = Some(Session { rec, tachys: tachys.clone(), started: pressed_at, stop: stop.clone(), target: target.clone(), latched: false, live_speaker: live_speaker.clone(), focus_ids });
     platform::set_active(true);
@@ -455,6 +457,7 @@ pub fn start(app: &AppHandle) {
             let st = app.state::<AppState>();
             let mut last_text = String::new();
             let mut last_spk = Instant::now() - Duration::from_secs(10);
+            let mut last_focus_emb: Option<Vec<f32>> = None;
             std::thread::sleep(Duration::from_millis(500));
             let mut seen = 0;
             while !stop.load(Ordering::SeqCst) {
@@ -474,8 +477,22 @@ pub fn start(app: &AppHandle) {
                 }
                 if speaker_on && secs >= 1.6 && last_spk.elapsed() > Duration::from_millis(2500) && st.spk.is_loaded() && !tachys.busy() {
                     last_spk = Instant::now();
-                    let snap = live.snapshot_16k(6.0);
-                    if let Some(e) = st.spk.try_embed(&snap) {
+                    // v0.2.2: with Focus on, the newest focus window already
+                    // has an embedding: the chip reads it (no second model run
+                    // competing with the speech model on a weak machine).
+                    let emb = if tachys.has_focus() {
+                        let e = tachys.focus_latest();
+                        if e.is_some() && e != last_focus_emb {
+                            last_focus_emb = e.clone();
+                            e
+                        } else {
+                            None
+                        }
+                    } else {
+                        let snap = live.snapshot_16k(6.0);
+                        st.spk.try_embed(&snap)
+                    };
+                    if let Some(e) = emb {
                         let speakers = st.db.lock().unwrap().speakers();
                         let cents: Vec<Vec<f32>> = speakers.iter().map(|s| s.centroid.clone()).collect();
                         match voice::best_match(&e, &cents) {
@@ -527,6 +544,8 @@ pub fn stop_and_process(app: &AppHandle) {
     let duration_ms = sess.started.elapsed().as_millis() as u32;
     st.busy.store(true, Ordering::SeqCst);
     state(app, "polishing", json!({}));
+    // v0.2.2: look the focused field up now, beside the speech model, not after it.
+    let pre_focus = platform::focus_soon();
     let app = app.clone();
     std::thread::spawn(move || {
         let st = app.state::<AppState>();
@@ -534,8 +553,8 @@ pub fn stop_and_process(app: &AppHandle) {
         let target = sess.target.clone();
         let res = match sess.rec.stop_native() {
             Ok((native, _rate)) => {
-                let (samples, pending, heard, outcome) = sess.tachys.finish(&native);
-                process(&app, samples, heard, pending, &sess.focus_ids, outcome, released, duration_ms, target, live_spk)
+                let (input, pending, heard, outcome) = sess.tachys.finish(&native);
+                process(&app, input, heard, pending, &sess.focus_ids, outcome, released, duration_ms, target, live_spk, pre_focus)
             }
             Err(e) => Err(("Microphone error".to_string(), e)),
         };
@@ -591,7 +610,7 @@ type PResult = Result<(), (String, String)>;
 #[allow(clippy::too_many_arguments)]
 fn process(
     app: &AppHandle,
-    samples: Vec<f32>,
+    input: halo_engine::vad::Input,
     heard: Option<core::Heard>,
     pending: Pending,
     focus_ids: &[i64],
@@ -600,6 +619,7 @@ fn process(
     duration_ms: u32,
     start_target: Target,
     live_spk: Option<(i64, u8)>,
+    pre_focus: std::sync::mpsc::Receiver<halo_core::field::FocusInfo>,
 ) -> PResult {
     let st = app.state::<AppState>();
     let settings = st.settings.lock().unwrap().clone();
@@ -616,7 +636,7 @@ fn process(
     let h = match (test_transcript(), heard) {
         (Some(t), _) => core::Heard { raw: t.to_string(), ..Default::default() },
         (None, Some(h)) => h,
-        (None, None) => core::hear(&st.stt, if want_spk { Some(&*st.spk) } else { None }, &samples, true).map_err(|e| ("Couldn't transcribe".to_string(), e))?,
+        (None, None) => core::hear_input(&st.stt, if want_spk { Some(&*st.spk) } else { None }, &input, true).map_err(|e| ("Couldn't transcribe".to_string(), e))?,
     };
     // Focus on my voice: the last windows were embedded beside the speech model.
     let (gate, focus_wait_ms) = pending.wait();
@@ -680,14 +700,16 @@ fn process(
         if use_llm {
             let fixes: Vec<(String, String)> = speaker.as_ref().map(|s| s.corrections.clone()).unwrap_or_default();
             let req = crate::llm::Request { text: &working, style, app: &start_target.app, vocab: &dict.vocab, fixes: &fixes };
-            match speed_mode(&st, &settings).llm_budget_ms() {
+            match halo_engine::hw::cleanup_budget(speed_mode(&st, &settings), released.elapsed()) {
                 None => match st.llm.cleanup(&req) {
                     Ok(c) => working = c,
                     Err(e) => eprintln!("[halo] cleanup: {e}"),
                 },
-                // Balanced: never hold the text back more than ~1 s; past
-                // that the rule-based cleanup below is what goes in.
-                Some(b) => match st.llm.cleanup_within(&req, Duration::from_millis(b)) {
+                // Balanced: never hold the text back more than ~1 s, and
+                // (v0.2.2) only as long as the whole wait can still stay
+                // under 1.5 s; past that the rule-based cleanup below is
+                // what goes in, at once.
+                Some(b) => match st.llm.cleanup_within(&req, b) {
                     halo_engine::llm::Within::Done(c) => working = c,
                     other => eprintln!("[halo] cleanup: rule-based text used ({other:?})"),
                 },
@@ -723,7 +745,8 @@ fn process(
     // 5. Insert
     stage(app, "insert", "active", None);
     let t = Instant::now();
-    let focus = platform::focus_info();
+    // Looked up at release (v0.2.2); look again only if that didn't answer.
+    let focus = pre_focus.recv_timeout(Duration::from_millis(600)).unwrap_or_else(|_| platform::focus_info());
     let mut target = field::classify(&focus, final_text.chars().count() > field::LONG_TEXT_CHARS);
     if !settings.layers.smart_insert {
         target.kind = FieldKind::Text;
@@ -732,16 +755,19 @@ fn process(
     if matches!(target.kind, FieldKind::Search | FieldKind::AddressBar) {
         final_text = text::search_text(&final_text, settings.search_mode, &dict.vocab);
     }
+    // v0.2.2: no fixed 40 ms settle; the key is already up (and any
+    // modifier still held is waited for).
     platform::wait_modifiers_released(800);
-    std::thread::sleep(Duration::from_millis(40));
     let mut inserted_ok = true;
     let mut fail_reason = String::new();
     let result = match target.method {
-        InsertMethod::Type => platform::type_text(&final_text, target.soft_newlines).or_else(|_| {
-            target.method = InsertMethod::Paste;
-            platform::paste_text(&final_text, settings.restore_clipboard)
-        }),
-        InsertMethod::Paste => platform::paste_text(&final_text, settings.restore_clipboard),
+        // Fast typing for short text, paste for long text in plain fields
+        // (halo_core::field::insert_plan); typing falls back to paste.
+        InsertMethod::Type | InsertMethod::Paste => {
+            let (r, how) = platform::insert_text(&final_text, &target, settings.restore_clipboard);
+            target.method = if how == "typed" { InsertMethod::Type } else { InsertMethod::Paste };
+            r
+        }
         InsertMethod::Clipboard => {
             inserted_ok = false;
             fail_reason = if target.kind == FieldKind::Password { "Halo won't type into password fields".into() } else { "No text box selected".into() };
@@ -774,8 +800,8 @@ fn process(
     }
     if debug_keys() {
         eprintln!(
-            "[halo] timing release->text {} ms (tachys {}, waited {:.0} ms, passes {}, trimmed {:.2} s) vad {:.1} hear {} (stt {:.0}, speaker {:.0}) clean {:?} (llm {}) check {:?} insert {:?} process {} ms",
-            lat.total, if hit { "hit" } else { "miss" }, outcome.waited_ms, outcome.started, outcome.trimmed_secs, outcome.vad_ms, hear_ms, h.stt_ms, h.speaker_ms, lat.clean, use_llm, lat.check, lat.insert, ms(t0)
+            "[halo] timing release->text {} ms (tachys {}, waited {:.0} ms, passes {}, trimmed {:.2} s, chunks {}/{} done while held) vad {:.1} hear {} (stt {:.0}, speaker {:.0}) clean {:?} (llm {}) check {:?} insert {:?} process {} ms",
+            lat.total, if hit { "hit" } else { "miss" }, outcome.waited_ms, outcome.started, outcome.trimmed_secs, outcome.chunks_ready, outcome.chunks, outcome.vad_ms, hear_ms, h.stt_ms, h.speaker_ms, lat.clean, use_llm, lat.check, lat.insert, ms(t0)
         );
     }
     stage(app, "insert", if inserted_ok { "done" } else { "failed" }, lat.insert);
@@ -815,7 +841,7 @@ fn process(
     *st.last_latency.lock().unwrap() = lat.clone();
     if settings.keep_audio && id > 0 {
         let path = st.audio_dir.join(format!("{id}.wav"));
-        if audio::write_wav(&path, &samples).is_ok() {
+        if audio::write_wav(&path, &input.concat()).is_ok() {
             st.db.lock().unwrap().set_audio(id, true);
         }
     }

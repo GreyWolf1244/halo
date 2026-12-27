@@ -98,6 +98,74 @@ pub fn type_text(text: &str, soft_newlines: bool) -> Result<(), String> {
     flush(&mut batch)
 }
 
+/// v0.2.2 typing: the whole text in as few SendInput calls as possible
+/// (Windows queues them in order), no sleeps between batches.
+pub fn type_text_fast(text: &str, soft_newlines: bool) -> Result<(), String> {
+    let mut batch: Vec<INPUT> = Vec::with_capacity(text.len() * 2 + 8);
+    for c in text.chars() {
+        match c {
+            '\r' => {}
+            '\n' => {
+                if soft_newlines {
+                    batch.push(key(VK_SHIFT, false));
+                }
+                batch.push(key(VK_RETURN, false));
+                batch.push(key(VK_RETURN, true));
+                if soft_newlines {
+                    batch.push(key(VK_SHIFT, true));
+                }
+            }
+            '\t' => {
+                batch.push(key(VK_TAB, false));
+                batch.push(key(VK_TAB, true));
+            }
+            _ => {
+                let mut buf = [0u16; 2];
+                for u in c.encode_utf16(&mut buf) {
+                    batch.push(unit(*u, false));
+                    batch.push(unit(*u, true));
+                }
+            }
+        }
+    }
+    for chunk in batch.chunks(1000) {
+        send(chunk)?;
+    }
+    Ok(())
+}
+
+/// v0.2.2 paste: Ctrl+V 10 ms after the clipboard is set, and the old
+/// clipboard comes back on a thread (the text is already in by then).
+pub fn paste_text_fast(text: &str, restore: bool) -> Result<(), String> {
+    let saved = if restore { Some(clipboard::save()) } else { None };
+    clipboard::set_text(text, true)?;
+    std::thread::sleep(Duration::from_millis(10));
+    let v = VIRTUAL_KEY(b'V' as u16);
+    send(&[key(VK_CONTROL, false), key(v, false), key(v, true), key(VK_CONTROL, true)])?;
+    if let Some(saved) = saved {
+        std::thread::spawn(move || {
+            // Give the target (Docs especially) time to read the clipboard first.
+            std::thread::sleep(Duration::from_millis(450));
+            clipboard::restore(saved);
+        });
+    }
+    Ok(())
+}
+
+/// v0.2.2 insert: the way `halo_core::field::insert_plan` picks for this
+/// field and text. Returns what was done ("typed" / "pasted").
+pub fn insert_text(text: &str, target: &halo_core::field::Target, restore: bool) -> (Result<(), String>, &'static str) {
+    use halo_core::field::InsertMethod;
+    match halo_core::field::insert_plan(target, text.chars().count()) {
+        InsertMethod::Type => match type_text_fast(text, target.soft_newlines) {
+            Ok(()) => (Ok(()), "typed"),
+            Err(_) => (paste_text_fast(text, restore), "pasted"),
+        },
+        InsertMethod::Paste => (paste_text_fast(text, restore), "pasted"),
+        InsertMethod::Clipboard => (copy_text(text), "clipboard"),
+    }
+}
+
 /// Paste through the clipboard, then restore what was there before.
 pub fn paste_text(text: &str, restore: bool) -> Result<(), String> {
     let saved = if restore { Some(clipboard::save()) } else { None };

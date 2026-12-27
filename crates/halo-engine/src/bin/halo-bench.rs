@@ -40,6 +40,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "../bench_insert.rs"]
+mod bench_insert;
+#[path = "../bench_e2e.rs"]
+mod e2e;
+
 const MIC_RATE: u32 = 48_000;
 
 /// Run the LLM on every take (to time Tachys with the LLM in the pass; LibriSpeech is clean read speech, so the gate skips it).
@@ -67,10 +72,14 @@ struct Args {
     mix: bool,
     mix_dir: PathBuf,
     realtime: usize,
+    e2e: bool,
+    speakers: usize,
+    offcheck: usize,
+    insert: String,
 }
 
 fn args() -> Args {
-    let mut a = Args { models: "models".into(), llm: PathBuf::new(), llm_alt: None, bench: "bench".into(), out: "bench-out.json".into(), label: "run".into(), takes: 12, idle_secs: 30, cold: false, mode: "new".into(), baseline: None, forced: 6, legacy: "v017".into(), mix: false, mix_dir: "bench/mix".into(), realtime: 8 };
+    let mut a = Args { models: "models".into(), llm: PathBuf::new(), llm_alt: None, bench: "bench".into(), out: "bench-out.json".into(), label: "run".into(), takes: 12, idle_secs: 30, cold: false, mode: "new".into(), baseline: None, forced: 6, legacy: "v017".into(), mix: false, mix_dir: "bench/mix".into(), realtime: 8, e2e: false, speakers: 8, offcheck: 2, insert: "new".into() };
     let v: Vec<String> = std::env::args().collect();
     let mut i = 1;
     if v.get(1).map(|x| x == "cold").unwrap_or(false) {
@@ -79,6 +88,10 @@ fn args() -> Args {
     }
     if v.get(1).map(|x| x == "mix").unwrap_or(false) {
         a.mix = true;
+        i = 2;
+    }
+    if v.get(1).map(|x| x == "e2e").unwrap_or(false) {
+        a.e2e = true;
         i = 2;
     }
     while i < v.len() {
@@ -98,6 +111,9 @@ fn args() -> Args {
             "--legacy" => a.legacy = next,
             "--mix" => a.mix_dir = next.into(),
             "--realtime" => a.realtime = next.parse().unwrap_or(8),
+            "--speakers" => a.speakers = next.parse().unwrap_or(8),
+            "--offcheck" => a.offcheck = next.parse().unwrap_or(2),
+            "--insert" => a.insert = next,
             other => panic!("unknown argument {other}"),
         }
         i += 2;
@@ -517,6 +533,9 @@ fn main() {
     }
     if a.mix {
         return mix_main(&a);
+    }
+    if a.e2e {
+        return e2e::main(&a);
     }
     let clips = load_clips(&a.bench);
     let cleanup_set = load_cleanup(&a.bench);

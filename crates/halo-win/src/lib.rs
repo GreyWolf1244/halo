@@ -42,7 +42,7 @@ pub use hotkey::{is_active, is_capturing, set_active, set_capture, set_hotkey, s
 #[cfg(windows)]
 pub use focus::{focus_info, foreground_window};
 #[cfg(windows)]
-pub use inject::{copy_text, paste_text, type_text, wait_modifiers_released};
+pub use inject::{copy_text, insert_text, paste_text, paste_text_fast, type_text, type_text_fast, wait_modifiers_released};
 
 #[cfg(not(windows))]
 mod stubs {
@@ -74,6 +74,15 @@ mod stubs {
     }
     pub fn copy_text(_t: &str) -> Result<(), String> {
         Err("Clipboard is only available on Windows".into())
+    }
+    pub fn type_text_fast(_t: &str, _soft_newlines: bool) -> Result<(), String> {
+        Err("Typing is only available on Windows".into())
+    }
+    pub fn paste_text_fast(_t: &str, _restore: bool) -> Result<(), String> {
+        Err("Pasting is only available on Windows".into())
+    }
+    pub fn insert_text(_t: &str, _target: &halo_core::field::Target, _restore: bool) -> (Result<(), String>, &'static str) {
+        (Err("Inserting is only available on Windows".into()), "clipboard")
     }
     pub fn wait_modifiers_released(_ms: u64) {}
 }

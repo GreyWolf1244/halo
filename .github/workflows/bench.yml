@@ -6,6 +6,13 @@ on:
   push:
     branches: [main, "bench-*"]
   workflow_dispatch:
+    inputs:
+      suite:
+        description: "all = everything; e2e = only the end-to-end release -> text-in-field probe"
+        default: all
+      e2e_extra:
+        description: "extra halo-bench e2e arguments (e.g. --insert v021)"
+        default: ""
 
 permissions:
   contents: read
@@ -40,6 +47,7 @@ jobs:
       PIN_AB: ${{ matrix.weak && format('scripts/weak-run.sh {0} 7000', matrix.cpus) || '' }}
       HALO_CORES: ${{ matrix.weak && matrix.cpus || '' }}
       HALO_RAM_MB: ${{ matrix.weak && '4096' || '' }}
+      SUITE: ${{ github.event.inputs.suite || 'all' }}
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
@@ -55,7 +63,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libasound2-plugins cmake clang libclang-dev pulseaudio
+          sudo apt-get install -y libasound2-dev libasound2-plugins cmake clang libclang-dev pulseaudio xvfb xfwm4 xdotool python3-gi gir1.2-gtk-3.0 dbus-x11
           pulseaudio --start --exit-idle-time=-1 || true
           pactl load-module module-null-sink sink_name=halo_null || true
           pactl set-default-source halo_null.monitor || true
@@ -83,7 +91,7 @@ jobs:
 
       - name: Build halo-bench
         shell: bash
-        run: cargo build --release --manifest-path crates/halo-engine/Cargo.toml --bin halo-bench
+        run: cargo build --release --manifest-path crates/halo-engine/Cargo.toml --bin halo-bench --features e2e
 
       - name: CPU
         shell: bash
@@ -91,6 +99,7 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then lscpu | head -20; else powershell -c "Get-CimInstance Win32_Processor | Select Name,NumberOfCores,NumberOfLogicalProcessors | Format-List"; fi
 
       - name: First press after launch (fresh process each, v0.1.9 path and v0.2.0 path alternating)
+        if: env.SUITE == 'all'
         shell: bash
         run: |
           mkdir -p bench-out
@@ -101,6 +110,7 @@ jobs:
           done
 
       - name: Run the timing probe + accuracy guard
+        if: env.SUITE == 'all'
         shell: bash
         run: |
           mkdir -p bench-out
@@ -111,14 +121,14 @@ jobs:
           fi
 
       - name: Speaker mixtures (v0.2.0 Focus on my voice) - leaked words, target WER, false drops; Tachys on/off with focus
-        if: always() && matrix.cpus != 1
+        if: (always() && matrix.cpus != 1) && env.SUITE == 'all'
         shell: bash
         run: |
           mkdir -p bench-out
           $PIN crates/halo-engine/target/release/halo-bench mix --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --mix bench/mix --out "bench-out/${TAG}-mix.json" --label "${GITHUB_SHA::7}" --realtime ${{ matrix.weak && 4 || 8 }}
 
       - name: Cleanup-stage grid (threads x prompt-lookup draft length), both model sizes
-        if: always() && !matrix.weak
+        if: (always() && !matrix.weak) && env.SUITE == 'all'
         continue-on-error: true
         shell: bash
         run: |
@@ -127,10 +137,28 @@ jobs:
           done
 
       - name: Microphone probe (separate process; runners may have no audio device)
-        if: always() && !matrix.weak
+        if: (always() && !matrix.weak) && env.SUITE == 'all'
         continue-on-error: true
         shell: bash
         run: crates/halo-engine/target/release/halo-bench mic "bench-out/${TAG}-mic.json"
+
+      - name: End to end (v0.2.2) - release -> text in a real text field (GTK TextView on Xvfb + xfwm4 / Win32 EDIT), Focus on with an enrolled voice, Auto tier
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p bench-out
+          B=crates/halo-engine/target/release/halo-bench
+          ARGS="e2e --models bench-models --llm bench-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --mix bench/mix --label ${GITHUB_SHA::7} ${{ github.event.inputs.e2e_extra }}"
+          if [ "$RUNNER_OS" = Linux ]; then
+            cat > /tmp/e2e.sh <<EOF
+          xfwm4 --compositor=off --sm-client-disable >/tmp/xfwm4.log 2>&1 &
+          sleep 2
+          $PIN $B $ARGS --out bench-out/${TAG}-e2e.json
+          EOF
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" bash /tmp/e2e.sh 2>&1 | tee bench-out/${TAG}-e2e.log
+          else
+            $B $ARGS --out bench-out/${TAG}-e2e.json 2>&1 | tee bench-out/${TAG}-e2e.log
+          fi
 
       - name: Results
         if: always()

@@ -425,6 +425,21 @@ pub fn from_atspi(a: &AtspiFocus) -> FocusInfo {
 /// Long text pastes instead of typing (typing 2,000 characters takes a while).
 pub const LONG_TEXT_CHARS: usize = 240;
 
+/// v0.2.2: plain text fields take typed text up to this many characters;
+/// longer text is pasted (one Ctrl+V, the clipboard put back afterwards),
+/// so the wait after release doesn't grow with the length of what was said.
+/// Search boxes, address bars and terminals are always typed (autocomplete,
+/// shells); rich editors (Google Docs...) always pasted.
+pub const TYPE_MAX_CHARS: usize = 240;
+
+/// How v0.2.2 inserts `chars` characters into `t` (see TYPE_MAX_CHARS).
+pub fn insert_plan(t: &Target, chars: usize) -> InsertMethod {
+    match (t.method, t.kind) {
+        (InsertMethod::Type, FieldKind::Text) if chars > TYPE_MAX_CHARS => InsertMethod::Paste,
+        (m, _) => m,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

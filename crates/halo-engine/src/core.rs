@@ -79,6 +79,13 @@ pub fn join_chunks(parts: &[(Timed, f32)]) -> Timed {
             if let Some(f) = tokens.iter_mut().find(|x| !x.trim().is_empty()) {
                 *f = lower_first(f);
             }
+        } else if !out.text.is_empty() && !out.text.ends_with(['.', '?', '!']) && JOINERS.contains(&first.as_str()) {
+            // "...the forged check," + "Then the young man": the chunk's
+            // capital is the cut's doing too.
+            text = lower_first(&text);
+            if let Some(f) = tokens.iter_mut().find(|x| !x.trim().is_empty()) {
+                *f = lower_first(f);
+            }
         }
         if !out.text.is_empty() {
             out.text.push(' ');
@@ -192,5 +199,13 @@ mod tests {
         let j = join_chunks(&[(a, 0.0), (c, 4.0)]);
         assert_eq!(j.text, "I had my coffee. We went home.");
         assert_eq!(j.tokens.concat().trim(), "I had my coffee. We went home.");
+        // After a comma the chunk's capital goes; a real name keeps it.
+        let d = tm("Of the forged check,", &[" Of", " the", " forged", " check", ","]);
+        let e = tm("Then he left.", &[" Then", " he", " left", "."]);
+        let j = join_chunks(&[(d.clone(), 0.0), (e, 3.0)]);
+        assert_eq!(j.text, "Of the forged check, then he left.");
+        assert_eq!(j.tokens.concat().trim(), "Of the forged check, then he left.");
+        let f = tm("Rogers left.", &[" Rogers", " left", "."]);
+        assert_eq!(join_chunks(&[(d, 0.0), (f, 3.0)]).text, "Of the forged check, Rogers left.");
     }
 }

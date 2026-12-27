@@ -27,6 +27,12 @@ pub struct Stt {
     /// v0.2.2: recent transcripts by exact audio (chunks transcribed while
     /// the key is held are not transcribed again at release).
     memo: Mutex<std::collections::VecDeque<(u64, usize, Timed)>>,
+    /// Audio being transcribed right now through the memo (v0.2.2): a second
+    /// caller for the same chunk waits for that answer instead of decoding
+    /// it again behind the model lock (the release used to redo a chunk the
+    /// chunk worker was halfway through).
+    inflight: Mutex<Vec<(u64, usize)>>,
+    inflight_cv: std::sync::Condvar,
 }
 
 const MEMO: usize = 24;
@@ -61,7 +67,7 @@ pub fn default_threads() -> i32 {
 impl Stt {
     /// `dir`: the extracted Parakeet folder (encoder/decoder/joiner.int8.onnx, tokens.txt).
     pub fn new(dir: &Path) -> Self {
-        Stt { dir: dir.to_path_buf(), rec: Mutex::new(None), threads: std::sync::atomic::AtomicI32::new(default_threads()), pad: std::sync::atomic::AtomicUsize::new(PAD), rtf: Default::default(), warm_rtf: Default::default(), memo: Default::default() }
+        Stt { dir: dir.to_path_buf(), rec: Mutex::new(None), threads: std::sync::atomic::AtomicI32::new(default_threads()), pad: std::sync::atomic::AtomicUsize::new(PAD), rtf: Default::default(), warm_rtf: Default::default(), memo: Default::default(), inflight: Default::default(), inflight_cv: Default::default() }
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -179,16 +185,33 @@ impl Stt {
     /// same either way).
     pub fn transcribe_memo(&self, samples: &[f32]) -> Result<Timed, String> {
         let k = audio_key(samples);
-        if let Some((_, _, t)) = self.memo.lock().unwrap().iter().find(|(kk, n, _)| *kk == k && *n == samples.len()) {
-            return Ok(t.clone());
+        let id = (k, samples.len());
+        let hit = |me: &Self| me.memo.lock().unwrap().iter().find(|(kk, n, _)| (*kk, *n) == id).map(|(_, _, t)| t.clone());
+        {
+            let mut f = self.inflight.lock().unwrap();
+            loop {
+                if let Some(t) = hit(self) {
+                    return Ok(t);
+                }
+                if !f.contains(&id) {
+                    f.push(id);
+                    break;
+                }
+                // Someone is decoding this very chunk: wait for its answer.
+                f = self.inflight_cv.wait(f).unwrap();
+            }
         }
-        let t = self.transcribe_timed(samples)?;
-        let mut m = self.memo.lock().unwrap();
-        if m.len() >= MEMO {
-            m.pop_front();
+        let r = self.transcribe_timed(samples);
+        if let Ok(t) = &r {
+            let mut m = self.memo.lock().unwrap();
+            if m.len() >= MEMO {
+                m.pop_front();
+            }
+            m.push_back((k, samples.len(), t.clone()));
         }
-        m.push_back((k, samples.len(), t.clone()));
-        Ok(t)
+        self.inflight.lock().unwrap().retain(|x| *x != id);
+        self.inflight_cv.notify_all();
+        r
     }
 
     /// Already transcribed (memo hit), without decoding.

@@ -241,7 +241,10 @@ pub const CHUNK_HIGH: f32 = 6.0;
 /// running when the key is released, and the release would wait for it.
 pub fn partials(tier: Tier) -> (f32, u64) {
     match tier {
-        Tier::Low => (4.0, 1400),
+        // v0.2.2: 3 s every 2 s (was 4 s every 1.4 s): the speech model is
+        // shared with the chunks done while the key is held, and a preview
+        // decode still running at release delays the text.
+        Tier::Low => (3.0, 2000),
         _ => (12.0, 650),
     }
 }
